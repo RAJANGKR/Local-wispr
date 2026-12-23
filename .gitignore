@@ -1,0 +1,10 @@
+.venv/
+.venv313/
+.cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+recordings/
+*.wav
+*.aiff
+.DS_Store

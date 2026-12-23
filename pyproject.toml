@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-dictation-lab"
+version = "0.1.0"
+description = "A local speech-to-text prototype for Apple Silicon Macs."
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-whisper",
+    "scipy>=1.17.1",  # Avoid older macOS 27-incompatible PROPACK wheels.
+    "sounddevice",
+]
+
+[project.scripts]
+dictate = "dictation.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["dictation*"]
