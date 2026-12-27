@@ -7,6 +7,7 @@ from pathlib import Path
 import select
 import sys
 from threading import Event
+from time import perf_counter
 
 from .audio import MAX_SECONDS, record_audio, record_audio_until_stop, validate_duration
 from .benchmark import benchmark_model, words
@@ -30,6 +31,7 @@ def add_model_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL,
                         help="A Hugging Face MLX model ID or local weights directory.")
     parser.add_argument("--language", help="Language code such as en or hi; omit for detection.")
+    parser.add_argument("--vocabulary", default="", help="Comma-separated spelling hints for Whisper.")
     parser.add_argument("--offline", action="store_true",
                         help="Use cached/local Whisper weights only; never download models.")
     parser.add_argument("--refine", action="store_true", help="Edit the transcript using a local Ollama model.")
@@ -71,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     refine = commands.add_parser("refine", help="Test local text refinement without a microphone.")
     refine.add_argument("text", help="The transcript to refine.")
     refine.add_argument("--refine-model", choices=LOCAL_MODELS, default=DEFAULT_REFINEMENT_MODEL)
+    refine.add_argument("--profile", action="store_true", help="Show local model loading, prompt and generation timing.")
 
     benchmark = commands.add_parser("benchmark", help="Compare raw Whisper models on one WAV file.")
     benchmark.add_argument("audio", type=Path)
@@ -78,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     benchmark.add_argument("--runs", type=int, choices=range(1, 6), default=2,
                            help="Calls per model (default: 2).")
     benchmark.add_argument("--language", help="Language code; omit for automatic detection.")
+    benchmark.add_argument("--vocabulary", default="", help="Comma-separated spelling hints for Whisper.")
     benchmark.add_argument("--reference", help="Exact spoken words for optional word error rate.")
     benchmark.add_argument("--allow-download", action="store_true",
                            help="Allow Hugging Face downloads for uncached models (offline by default).")
@@ -111,23 +115,29 @@ def record_clip(destination: Path, args: argparse.Namespace) -> Path:
 def transcribe_path(path: Path, args: argparse.Namespace) -> Transcription:
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
-    result = transcribe_audio(path, model=args.model, language=args.language)
+    options = {"model": args.model, "language": args.language}
+    if args.vocabulary:
+        options["vocabulary"] = args.vocabulary
+    result = transcribe_audio(path, **options)
     if not args.refine or not result.text:
         return result
     print("Refining with local Ollama...", file=sys.stderr, flush=True)
+    started = perf_counter()
     try:
         edited = refine_text(result.text, args.refine_model)
         return replace(result, raw_text=result.text, text=edited.text,
                        refinement_seconds=edited.elapsed_seconds)
     except RefinementError as exc:
-        return replace(result, refinement_error=str(exc))
+        return replace(result, refinement_error=str(exc),
+                       refinement_seconds=perf_counter() - started)
 
 
 def emit_transcription(result: Transcription, *, copy: bool = False, show_raw: bool = False) -> None:
     if show_raw and result.raw_text is not None:
         print(f"Raw transcript: {result.raw_text}", file=sys.stderr)
     if result.refinement_seconds is not None:
-        print(f"Refinement: {result.refinement_seconds:.2f}s", file=sys.stderr)
+        label = "Refinement attempt" if result.refinement_error is not None else "Refinement"
+        print(f"{label}: {result.refinement_seconds:.2f}s", file=sys.stderr)
     if result.refinement_error is not None:
         print(f"Refinement skipped: {result.refinement_error} Using raw transcript.", file=sys.stderr)
     print(result.text, flush=True)
@@ -274,7 +284,8 @@ def run_benchmark(args: argparse.Namespace) -> int:
         print(f"\n--- {model} ---", flush=True)
         try:
             result = benchmark_model(args.audio, model, runs=args.runs,
-                                     language=args.language, reference=args.reference)
+                                     language=args.language, reference=args.reference,
+                                     vocabulary=args.vocabulary)
         except Exception as exc:
             failed = True
             print(f"Benchmark failed for {model}: {exc}", file=sys.stderr)
@@ -301,6 +312,17 @@ def main(argv: list[str] | None = None) -> int:
                 edited = refine_text(args.text, args.refine_model)
                 print(edited.text)
                 print(f"Refinement: {edited.elapsed_seconds:.2f}s", file=sys.stderr)
+                if args.profile and edited.profile:
+                    profile = edited.profile
+                    print(f"Editor requests: {profile.attempts}", file=sys.stderr)
+                    for label, seconds in (("Model loading", profile.load_seconds),
+                                           ("Prompt evaluation", profile.prompt_seconds),
+                                           ("Token generation", profile.generation_seconds)):
+                        print(f"{label}: {seconds:.3f}s" if seconds is not None
+                              else f"{label}: unavailable", file=sys.stderr)
+                    if profile.tokens_per_second is not None:
+                        print(f"Output: {profile.output_tokens} tokens | {profile.tokens_per_second:.1f} tokens/s",
+                              file=sys.stderr)
                 return 0
             except RefinementError as exc:
                 print(args.text)

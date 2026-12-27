@@ -70,6 +70,7 @@ def benchmark_model(
     runs: int = 2,
     language: str | None = None,
     reference: str | None = None,
+    vocabulary: str = "",
     engine: Callable[..., Transcription] = transcribe_audio,
 ) -> BenchmarkResult:
     if not 1 <= runs <= 5:
@@ -77,7 +78,10 @@ def benchmark_model(
     duration = wav_duration(path)
     if reference is not None and not words(reference):
         raise ValueError("Reference must contain at least one word.")
-    results = tuple(engine(path, model=model, language=language) for _ in range(runs))
+    options = {"model": model, "language": language}
+    if vocabulary:
+        options["vocabulary"] = vocabulary
+    results = tuple(engine(path, **options) for _ in range(runs))
     error_rate = None if reference is None else mean(
         word_error_rate(reference, result.text) for result in results
     )

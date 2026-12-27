@@ -23,6 +23,7 @@ private enum Page: String, CaseIterable {
 
 struct DesktopView: View {
     @ObservedObject var backend: DesktopBackend
+    @ObservedObject var loginItems: LoginItemController
     @State private var page: Page = .home
     @State private var search = ""
     @State private var confirmClear = false
@@ -270,6 +271,17 @@ struct DesktopView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Text("\(entry.wordCount) words  ·  \(String(format: "%.1f", entry.totalSeconds))s processing")
                     .font(.system(size: 11)).foregroundStyle(muted)
+                if let refinementSeconds = entry.refinementSeconds {
+                    let modelLabel = entry.refinementModel == "qwen3:1.7b" ? "Qwen 1.7B" : "Qwen 4B"
+                    Text(String(format: "Whisper %.2fs · %@ %.2fs", entry.engineSeconds, modelLabel, refinementSeconds)
+                         + (entry.refinementAttempts == 2 ? " · 2 attempts" : ""))
+                        .font(.system(size: 11)).foregroundStyle(muted)
+                }
+                if let warning = entry.refinementWarning {
+                    Label("Whisper only · refinement skipped", systemImage: "exclamationmark.circle")
+                        .font(.system(size: 11)).foregroundStyle(.orange)
+                        .help(warning)
+                }
             }
             Spacer(minLength: 0)
             Button {
@@ -293,6 +305,25 @@ struct DesktopView: View {
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 20) {
+            settingsCard("Startup", icon: "power") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle("Launch VoiceDock at login", isOn: Binding(
+                        get: { loginItems.state.isRegistered },
+                        set: { loginItems.setEnabled($0) }
+                    )).toggleStyle(.switch)
+                    Text(loginItems.state.message).font(.system(size: 12)).foregroundStyle(muted)
+                    if let error = loginItems.errorMessage {
+                        Text(error).font(.system(size: 12)).foregroundStyle(.orange)
+                    }
+                    Button("Open Login Items settings") { loginItems.openSystemSettings() }
+                    Divider()
+                    Toggle("Show dashboard when app launches", isOn: $backend.openDashboardOnLaunch).toggleStyle(.switch)
+                    Text("Turn this off to start quietly in the menu bar. VoiceDock only opens the microphone when you initiate dictation.")
+                        .font(.system(size: 12)).foregroundStyle(muted)
+                    Text(backend.packaged ? "Packaged build: Python and its libraries are bundled. Model weights remain in your local caches." : "Development build: keep VoiceDock and its Python environment in the project directory.")
+                        .font(.system(size: 11)).foregroundStyle(muted)
+                }
+            }
             settingsCard("Speech recognition", icon: "waveform") {
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("Whisper model", selection: $backend.model) {
@@ -303,10 +334,32 @@ struct DesktopView: View {
                         .font(.system(size: 12)).foregroundStyle(muted)
                 }
             }
+            settingsCard("Custom vocabulary", icon: "character.book.closed") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Names and technical terms")
+                        .font(.system(size: 12, weight: .medium))
+                    TextField("e.g. Whisper, Qwen, Ollama, MLX", text: $backend.vocabulary, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...4)
+                        .disabled(backend.phase.busy)
+                    Text("Separate terms with commas or new lines. Whisper uses these as spelling hints, not automatic replacements.")
+                        .font(.system(size: 12)).foregroundStyle(muted)
+                    Text("Optional · up to 30 terms and 600 UTF-8 bytes")
+                        .font(.system(size: 11)).foregroundStyle(backend.vocabulary.utf8.count > 600 ? Color.orange : muted)
+                }
+            }
             settingsCard("Text refinement", icon: "wand.and.stars") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Refine transcripts with Qwen3 4B", isOn: $backend.refine).toggleStyle(.switch).disabled(backend.phase.busy)
-                    Text("Requires a running local Ollama server and the downloaded Qwen model. If refinement fails, Whisper's original transcript is used.")
+                    Toggle("Refine transcripts with Qwen3", isOn: $backend.refine).toggleStyle(.switch).disabled(backend.phase.busy)
+                    Picker("Refinement model", selection: $backend.refinementModel) {
+                        Text("Qwen3 4B · balanced").tag("qwen3:4b")
+                        Text("Qwen3 1.7B · lightweight").tag("qwen3:1.7b")
+                    }.disabled(!backend.refine || backend.phase.busy)
+                    if backend.refinementModel == "qwen3:1.7b" {
+                        Text("If not installed, run ollama pull qwen3:1.7b once in Terminal. The app does not download models.")
+                            .font(.system(size: 12)).foregroundStyle(muted)
+                    }
+                    Text("Requires a running local Ollama server and the selected downloaded model. If refinement fails, Whisper's original transcript is used.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                 }
             }
@@ -314,6 +367,7 @@ struct DesktopView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack { Text("Start / stop dictation"); Spacer(); Text("⌃ ⇧ Space").font(.system(.body, design: .monospaced)) }
                     Divider()
+                    Toggle("Show floating recording indicator", isOn: $backend.showIndicator).toggleStyle(.switch)
                     Toggle("Insert into the original focused field", isOn: $backend.autoPaste).toggleStyle(.switch).disabled(backend.phase.busy)
                     Text("When insertion isn't safe or available, the transcript is copied to the clipboard.")
                         .font(.system(size: 12)).foregroundStyle(muted)
@@ -332,6 +386,7 @@ struct DesktopView: View {
                 }
             }
         }
+        .onAppear { loginItems.refresh() }
     }
 
     private func settingsCard<Content: View>(_ title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
@@ -347,6 +402,8 @@ struct DesktopView: View {
 
 final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let backend = DesktopBackend()
+    private let indicator = RecordingIndicatorController()
+    private let loginItems = LoginItemController()
     private var window: NSWindow?
     private var item: NSStatusItem?
 
@@ -357,16 +414,20 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appWindow.title = "VoiceDock"
         appWindow.minSize = NSSize(width: 840, height: 600)
         appWindow.isReleasedWhenClosed = false
-        appWindow.contentViewController = NSHostingController(rootView: DesktopView(backend: backend))
+        appWindow.contentViewController = NSHostingController(rootView: DesktopView(backend: backend, loginItems: loginItems))
         appWindow.center()
         appWindow.delegate = self
         window = appWindow
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        backend.onStateChange = { [weak self] in self?.updateMenu() }
+        backend.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.updateMenu()
+            self.indicator.update(self.backend)
+        }
         backend.registerShortcut()
         updateMenu()
         backend.startEngine()
-        showWindow()
+        if backend.openDashboardOnLaunch { showWindow() }
     }
 
     private func updateMenu() {
@@ -402,7 +463,11 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func quitApp() { NSApplication.shared.terminate(nil) }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
-    func applicationWillTerminate(_ notification: Notification) { backend.shutdown() }
+    func applicationDidBecomeActive(_ notification: Notification) { loginItems.refresh() }
+    func applicationWillTerminate(_ notification: Notification) {
+        indicator.shutdown()
+        backend.shutdown()
+    }
 }
 
 @main

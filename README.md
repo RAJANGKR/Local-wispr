@@ -1,8 +1,6 @@
-# Local Dictation Lab — Milestone 8
+# Local Dictation Lab — Milestone 13
 
-A small local speech-to-text prototype for an Apple Silicon Mac. The aim is to
-understand each component of the audio-to-text pipeline before building a native
-desktop app. This is an original project, not a copy of another application's UI.
+An offline-first local speech-to-text CLI and native macOS menu-bar app (`VoiceDock`) for Apple Silicon Macs, powered by MLX Whisper with optional local Ollama text refinement, custom vocabulary hints, global hotkey capture, floating recording indicator, and standalone app packaging. This is an original project, not a copy of another application's UI.
 
 ## Setup
 
@@ -132,7 +130,12 @@ For a smaller model, pull `qwen3:1.7b` and select it with
 `--refine-model qwen3:1.7b`. No Python package or API key is needed.
 The Python client calls `127.0.0.1:11434` directly, verifies an installed
 supported local model tag, requests structured JSON, and falls back to the raw
-transcript on failure or if validation detects changed numbers or links.
+transcript on failure. If the first output changes, removes, adds, or reorders
+protected literal numbers, URLs or email addresses, the client retries once
+with unique placeholders for those values, restores them in Python, and
+validates the result again. If that still fails, the raw transcript is used.
+The retry may add latency, and failed refinement time is included in new
+desktop history metrics; rejected edits are marked as Whisper-only.
 Keep Ollama in local-only mode. The editor can still make subtle semantic
 mistakes; compare against the raw text when accuracy matters.
 It does not reconstruct words the speech recognizer got wrong.
@@ -273,6 +276,157 @@ The development bundle is ad-hoc signed, not notarized or independently
 installable. It uses the same on-device inference and clipboard safeguards as
 the CLI.
 
-The next steps are testing real recording/insertion on the native UI, adding
-custom vocabulary, and measuring end-to-end latency. Meeting transcription
-and other extras are intentionally out of scope for this milestone.
+## Milestone 9 — custom vocabulary
+
+In VoiceDock Settings, enter names and technical terms in the Custom
+vocabulary field, separated by commas or new lines. The list is optional,
+persisted in UserDefaults and limited to 30 distinct terms and 600 UTF-8
+bytes by the Python worker. It is passed to Whisper as its initial prompt,
+not a search-and-replace rule or text-refinement instruction. Hints can help
+recognize names but can also bias recognition toward words you did not say;
+test on varied clips and leave the field empty when no hints are useful.
+
+Use the same existing recording to compare recognition with and without hints:
+
+```zsh
+python -m dictation benchmark recordings/benchmark.wav --models mlx-community/whisper-small-mlx --reference "I am building a local speech recognition application using Whisper and Qwen."
+python -m dictation benchmark recordings/benchmark.wav --models mlx-community/whisper-small-mlx --reference "I am building a local speech recognition application using Whisper and Qwen." --vocabulary "Whisper, Qwen, Ollama, speech recognition"
+```
+
+Quit VoiceDock before reopening a rebuilt development bundle. History and
+settings stay in the same application preferences domain across normal app
+restarts and system reboots; a separate database is not necessary for the
+current capped history. Larger history and indexed queries may justify
+SQLite later.
+
+## Milestone 10 — floating recording indicator
+
+When a desktop dictation starts, a small, click-through AppKit panel appears
+near the bottom of the display under the pointer. It shows microphone opening,
+recording elapsed time, transcription and optional refinement, followed by a
+brief copy/insertion status or warning. The timer starts when the worker
+actually opens the input stream. It does not display transcript text.
+
+`native/RecordingIndicator.swift` builds the SwiftUI status view and its
+non-activating NSPanel. The panel never requests keyboard focus or handles
+mouse events, so it is designed to preserve the original editable-field
+target. Settings includes a toggle to hide it. The actual placement and
+behaviour in other apps (especially full-screen spaces) need desktop testing.
+
+Quit VoiceDock, reopen the rebuilt bundle, then click into a TextEdit
+document and press Control+Shift+Space. Check the indicator and repeat the
+shortcut to stop. Verify the final text, and then check History. Closing the
+dashboard should leave the global shortcut and indicator available.
+Meeting transcription and other extras remain out of scope.
+
+## Milestone 11 — latency profiling and model choice
+
+New saved dictations show separate Whisper and Qwen elapsed times, plus the
+retry count when a successful edit required two attempts. Existing history
+remains readable. VoiceDock Settings now offers the installed Qwen3 4B model
+by default, or the optional Qwen3 1.7B model for a speed/quality comparison.
+The smaller model must be downloaded explicitly before selecting it:
+
+```zsh
+ollama pull qwen3:1.7b
+```
+
+No model is downloaded by the desktop app. Both selections use the same
+structured-output, local-model verification, validation and fallback logic.
+Smaller models may be faster, but may also follow editing instructions less
+reliably. Compare the same input before changing the default.
+
+To profile a text-only edit with the installed model:
+
+```zsh
+python -m dictation refine "Um hey, can we meet tomorrow at 6 pm?" --profile
+```
+
+The profiler separates server model-loading, prompt-evaluation and token-
+generation durations. It also reports output tokens per second and counts
+completed editor requests. Timings are summed across a successful protected
+value retry; total wall-clock time includes additional local overhead.
+Server metrics are marked unavailable if missing. A repeated prompt may
+benefit from Ollama's caches, so repeat timings are not cold-start timings.
+
+Quit and reopen the rebuilt VoiceDock bundle to use the new settings.
+
+## Milestone 12 — startup and login items
+
+VoiceDock Settings includes **Launch VoiceDock at login**. Registration uses
+Apple's `ServiceManagement.SMAppService.mainApp` API. It is not enabled by the
+build script or on startup: you choose whether to register it. The toggle
+reflects macOS registration status, including pending approval or failure.
+Use Open Login Items settings to review or approve it yourself.
+
+You may also disable **Show dashboard when app launches** to leave VoiceDock
+available from the menu bar without opening its window. The app starts the
+Python worker but does not access the microphone until you begin dictation.
+Ollama must still be running separately for optional refinement.
+
+The app is still a development bundle that requires the existing project
+directory and Python environment. macOS may require reapproval after a
+rebuild or relocation. Turn automatic startup off before moving or deleting
+the development app. A real logout/login test is needed to verify registration.
+
+Run the native login-item controller tests (mock service, no actual system
+settings changed):
+
+```zsh
+./scripts/test-desktop.sh
+```
+
+## Milestone 13 — packaged personal Mac application
+
+Build a separate app bundle that includes the Python 3.13 interpreter,
+standard library, installed dependency packages and dictation backend:
+
+```zsh
+source .venv313/bin/activate
+python scripts/package-desktop.py
+```
+
+This creates `dist/VoiceDock.app` without replacing the development app in
+`build/`. It copies the local Python environment's dependencies, excluding
+the editable project reference, bytecode caches and unused Tcl/Tk/IDLE.
+It relocates framework library references, checks the embedded interpreter
+and worker protocol, and ad-hoc signs the bundle. It refuses to overwrite
+an existing packaged app. There are no dependency or model downloads.
+
+The packaged app uses its own Python runtime regardless of where the app
+bundle is located. The desktop recording adapter directly reads mono 16-bit
+PCM WAV and resamples it to 16 kHz with SciPy, so it does not depend on
+the system FFmpeg executable. FFmpeg remains a dependency of the CLI's
+general file transcription path.
+
+Quit the development app, then test the package:
+
+```zsh
+open dist/VoiceDock.app
+```
+
+For personal installation, quit VoiceDock and drag the packaged app from
+`dist/` into Applications in Finder. Keep only one VoiceDock process running.
+Only after testing the installed app should you try enabling Launch VoiceDock
+at login. macOS may request new microphone or Accessibility approval.
+
+The app reuses the existing Hugging Face model cache and local Ollama server
+instead of copying multi-gigabyte weights. On another Mac you would need to
+download the Whisper models and install/configure Ollama for refinement.
+This is an Apple Silicon, ad-hoc signed personal package, not a notarized
+installer or a tested cross-machine distribution. If the build session lacks
+Metal access, GPU inference must be tested separately on the actual desktop.
+
+### VoiceDock application icon
+
+The original mint waveform icon is rendered by `scripts/render-icon.swift`
+using Core Graphics. Its transparent 1024-pixel PNG and multi-resolution
+macOS ICNS file live in `native/assets/`. Regenerate them if the artwork changes:
+
+```zsh
+./scripts/build-icon.sh
+```
+
+The desktop build copies the ICNS into the app's Resources directory and
+registers it through `CFBundleIconFile` in Info.plist. The packaged build
+inherits this icon; no additional image-generation dependencies are needed.

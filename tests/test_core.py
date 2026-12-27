@@ -6,12 +6,30 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from dictation.audio import PCMBuffer, record_audio_until_stop, validate_duration, write_pcm_wav
+from dictation.audio import PCMBuffer, read_recorded_pcm, record_audio_until_stop, validate_duration, write_pcm_wav
 from dictation.cli import build_parser, main
-from dictation.transcription import DEFAULT_MODEL, transcribe_audio
+from dictation.transcription import DEFAULT_MODEL, transcribe_audio, vocabulary_prompt
 
 
 class AudioTests(unittest.TestCase):
+    def test_read_recorded_pcm_normalizes_16_bit_samples(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pcm.wav"
+            write_pcm_wav(path, b"\x00\x80\x00\x00\xff\x7f")
+            samples = read_recorded_pcm(path)
+            self.assertEqual(samples.dtype, np.float32)
+            np.testing.assert_allclose(samples, [-1.0, 0.0, 32767 / 32768])
+
+    def test_read_recorded_pcm_resamples_native_rate(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pcm.wav"
+            write_pcm_wav(path, np.zeros(4800, dtype="<i2").tobytes(), sample_rate=48000)
+            samples = read_recorded_pcm(path)
+            self.assertEqual(len(samples), 1600)
+            self.assertEqual(samples.dtype, np.float32)
+
     def test_wav_metadata_and_samples(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.wav"
@@ -77,6 +95,37 @@ class AudioTests(unittest.TestCase):
 
 
 class TranscriptionTests(unittest.TestCase):
+    def test_desktop_pcm_path_passes_samples_not_a_file(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.wav"
+            write_pcm_wav(path, b"\x00\x00")
+            def engine(samples, **kwargs):
+                self.assertIsInstance(samples, np.ndarray)
+                self.assertEqual(len(samples), 1)
+                return {"text": "Hello.", "language": "en"}
+            result = transcribe_audio(path, recorded_pcm=True, engine=engine)
+            self.assertEqual(result.text, "Hello.")
+
+    def test_vocabulary_normalization(self):
+        self.assertEqual(vocabulary_prompt(" Whisper, Qwen\nwhisper, C++ , MLX "), "Whisper, Qwen, C++, MLX.")
+        self.assertIsNone(vocabulary_prompt(" , \n "))
+        for value in ("a" * 601, ",".join(map(str, range(31))), "<|endoftext|>"):
+            with self.assertRaises(ValueError):
+                vocabulary_prompt(value)
+
+    def test_vocabulary_reaches_whisper_initial_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.wav"
+            write_pcm_wav(path, b"\x00\x00")
+
+            def engine(audio, **kwargs):
+                self.assertEqual(kwargs["initial_prompt"], "Whisper, Qwen.")
+                return {"text": "Whisper and Qwen.", "language": "en"}
+
+            result = transcribe_audio(path, vocabulary="Whisper, Qwen", engine=engine)
+            self.assertEqual(result.text, "Whisper and Qwen.")
+
     def test_adapter_passes_options_and_returns_text(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample.wav"

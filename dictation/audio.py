@@ -1,6 +1,7 @@
 """Capture microphone audio and write an uncompressed WAV file."""
 
 from collections.abc import Callable
+from math import gcd
 from pathlib import Path
 from threading import Event
 import wave
@@ -9,6 +10,28 @@ SAMPLE_RATE = 16_000
 CHANNELS = 1
 SAMPLE_WIDTH = 2  # signed 16-bit PCM
 MAX_SECONDS = 120
+
+
+def read_recorded_pcm(path: Path):
+    """Read our mono 16-bit WAV directly and return Whisper-ready float32 samples."""
+    import numpy as np
+
+    with wave.open(str(path), "rb") as source:
+        if source.getnchannels() != CHANNELS or source.getsampwidth() != SAMPLE_WIDTH:
+            raise ValueError("Expected a mono, 16-bit PCM recording.")
+        rate = source.getframerate()
+        frames = source.getnframes()
+        if rate <= 0 or not 0 < frames <= rate * MAX_SECONDS:
+            raise ValueError("Invalid or overlong microphone recording.")
+        pcm = source.readframes(frames)
+    if len(pcm) != frames * SAMPLE_WIDTH:
+        raise ValueError("Incomplete microphone recording.")
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if rate != SAMPLE_RATE:
+        from scipy.signal import resample_poly
+        factor = gcd(rate, SAMPLE_RATE)
+        samples = resample_poly(samples, SAMPLE_RATE // factor, rate // factor)
+    return np.ascontiguousarray(samples, dtype=np.float32)
 
 
 def validate_duration(seconds: float) -> None:
