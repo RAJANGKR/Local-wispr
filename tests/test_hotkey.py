@@ -65,7 +65,7 @@ class HotkeyTests(unittest.TestCase):
             factory.return_value.__enter__.return_value = bridge
             self.assertEqual(run_hotkey(args), 0)
             pipeline.assert_called_once()
-            emit.assert_called_once_with(outcome, copy=True)
+            emit.assert_called_once_with(outcome, copy=True, show_raw=False)
 
 
 if __name__ == "__main__":

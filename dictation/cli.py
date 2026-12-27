@@ -1,6 +1,7 @@
 """Command-line entry point for local dictation."""
 
 import argparse
+from dataclasses import replace
 import os
 from pathlib import Path
 import select
@@ -8,10 +9,12 @@ import sys
 from threading import Event
 
 from .audio import MAX_SECONDS, record_audio, record_audio_until_stop, validate_duration
+from .benchmark import benchmark_model, words
 from .clipboard import copy_text
 from .hotkey import HotkeyBridge
+from .refinement import DEFAULT_REFINEMENT_MODEL, LOCAL_MODELS, RefinementError, refine_text
 from .session import SessionMetrics, capture_and_transcribe
-from .transcription import DEFAULT_MODEL, Transcription, transcribe_audio
+from .transcription import DEFAULT_MODEL, SMALL_MODEL, Transcription, transcribe_audio
 
 
 def add_record_options(parser: argparse.ArgumentParser) -> None:
@@ -28,7 +31,11 @@ def add_model_options(parser: argparse.ArgumentParser) -> None:
                         help="A Hugging Face MLX model ID or local weights directory.")
     parser.add_argument("--language", help="Language code such as en or hi; omit for detection.")
     parser.add_argument("--offline", action="store_true",
-                        help="Use cached/local weights only; never download models.")
+                        help="Use cached/local Whisper weights only; never download models.")
+    parser.add_argument("--refine", action="store_true", help="Edit the transcript using a local Ollama model.")
+    parser.add_argument("--refine-model", choices=LOCAL_MODELS, default=DEFAULT_REFINEMENT_MODEL,
+                        help="Local text-editing model (default: qwen3:4b).")
+    parser.add_argument("--show-raw", action="store_true", help="Show the original transcript when refining.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,8 +63,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     hotkey = commands.add_parser("hotkey", help="Toggle recording anywhere with Control+Shift+Space.")
     hotkey.add_argument("--device", type=int, help="Optional microphone device index.")
-    hotkey.add_argument("--copy", action="store_true", help="Copy each transcript to the clipboard.")
+    output = hotkey.add_mutually_exclusive_group()
+    output.add_argument("--copy", action="store_true", help="Copy each transcript to the clipboard.")
+    output.add_argument("--paste", action="store_true", help="Insert into the original editable field, or copy if unavailable.")
     add_model_options(hotkey)
+
+    refine = commands.add_parser("refine", help="Test local text refinement without a microphone.")
+    refine.add_argument("text", help="The transcript to refine.")
+    refine.add_argument("--refine-model", choices=LOCAL_MODELS, default=DEFAULT_REFINEMENT_MODEL)
+
+    benchmark = commands.add_parser("benchmark", help="Compare raw Whisper models on one WAV file.")
+    benchmark.add_argument("audio", type=Path)
+    benchmark.add_argument("--models", nargs="+", default=[DEFAULT_MODEL, SMALL_MODEL])
+    benchmark.add_argument("--runs", type=int, choices=range(1, 6), default=2,
+                           help="Calls per model (default: 2).")
+    benchmark.add_argument("--language", help="Language code; omit for automatic detection.")
+    benchmark.add_argument("--reference", help="Exact spoken words for optional word error rate.")
+    benchmark.add_argument("--allow-download", action="store_true",
+                           help="Allow Hugging Face downloads for uncached models (offline by default).")
 
     commands.add_parser("devices", help="List available audio devices.")
     return parser
@@ -88,10 +111,25 @@ def record_clip(destination: Path, args: argparse.Namespace) -> Path:
 def transcribe_path(path: Path, args: argparse.Namespace) -> Transcription:
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
-    return transcribe_audio(path, model=args.model, language=args.language)
+    result = transcribe_audio(path, model=args.model, language=args.language)
+    if not args.refine or not result.text:
+        return result
+    print("Refining with local Ollama...", file=sys.stderr, flush=True)
+    try:
+        edited = refine_text(result.text, args.refine_model)
+        return replace(result, raw_text=result.text, text=edited.text,
+                       refinement_seconds=edited.elapsed_seconds)
+    except RefinementError as exc:
+        return replace(result, refinement_error=str(exc))
 
 
-def emit_transcription(result: Transcription, *, copy: bool = False) -> None:
+def emit_transcription(result: Transcription, *, copy: bool = False, show_raw: bool = False) -> None:
+    if show_raw and result.raw_text is not None:
+        print(f"Raw transcript: {result.raw_text}", file=sys.stderr)
+    if result.refinement_seconds is not None:
+        print(f"Refinement: {result.refinement_seconds:.2f}s", file=sys.stderr)
+    if result.refinement_error is not None:
+        print(f"Refinement skipped: {result.refinement_error} Using raw transcript.", file=sys.stderr)
     print(result.text, flush=True)
     print(f"Language: {result.language or 'unknown'} | Engine: {result.elapsed_seconds:.2f}s",
           file=sys.stderr)
@@ -135,7 +173,7 @@ def run_session(args: argparse.Namespace) -> int:
                 continue
             metrics.add(result)
             print(f"Dictation #{metrics.count}", file=sys.stderr)
-            emit_transcription(result, copy=args.copy)
+            emit_transcription(result, copy=args.copy, show_raw=args.show_raw)
     except KeyboardInterrupt:
         print("\nSession stopped.", file=sys.stderr)
     finally:
@@ -146,12 +184,39 @@ def run_session(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def insert_or_copy(bridge: HotkeyBridge, result: Transcription, target_status: str) -> None:
+    """Auto-insert only when the original field was captured; otherwise copy."""
+    if not result.text.strip():
+        return
+    status = bridge.request("insert", text=result.text) if target_status == "captured" else target_status
+    if status == "inserted":
+        print("Inserted into the original text field.", file=sys.stderr)
+        return
+    if status == "paste_sent":
+        print("Paste shortcut sent to the original text field. Transcript remains on clipboard.",
+              file=sys.stderr)
+        return
+    if status == "uncertain":
+        print("Insert outcome uncertain. Check the original field before pasting again.", file=sys.stderr)
+        return
+    try:
+        copy_text(result.text)
+        print(f"Automatic insertion unavailable ({status}); copied to clipboard instead.", file=sys.stderr)
+    except Exception as exc:
+        print(f"Automatic insertion unavailable ({status}); clipboard copy failed: {exc}", file=sys.stderr)
+
 def run_hotkey(args: argparse.Namespace) -> int:
     metrics = SessionMetrics()
     with HotkeyBridge() as bridge:
         print("Global hotkey ready: Control+Shift+Space.", file=sys.stderr)
         print("Press once to start, again to stop. Return here and press Ctrl+C to quit.",
               file=sys.stderr)
+        if args.paste:
+            permission = bridge.request("authorize")
+            if permission != "authorized":
+                print("Accessibility permission is required for automatic insertion. "
+                      "Grant it in System Settings; the clipboard remains a fallback.", file=sys.stderr)
 
         def wait_for_stop(finished: Event) -> None:
             bridge.wait_for_toggle(finished)
@@ -170,6 +235,10 @@ def run_hotkey(args: argparse.Namespace) -> int:
                 bridge.set_accepting(True)
                 print("Idle — waiting for shortcut.", file=sys.stderr, flush=True)
                 bridge.wait_for_toggle()
+                target_status = bridge.request("capture") if args.paste else "disabled"
+                if args.paste and target_status != "captured":
+                    print(f"Target not eligible for automatic insertion ({target_status}); "
+                          "will copy the transcript.", file=sys.stderr)
                 print(f"Recording... Press shortcut to stop (max {MAX_SECONDS}s).",
                       file=sys.stderr, flush=True)
                 try:
@@ -181,7 +250,9 @@ def run_hotkey(args: argparse.Namespace) -> int:
                     print(f"Dictation failed: {exc}", file=sys.stderr)
                     continue
                 metrics.add(result)
-                emit_transcription(result, copy=args.copy)
+                emit_transcription(result, copy=args.copy, show_raw=args.show_raw)
+                if args.paste:
+                    insert_or_copy(bridge, result, target_status)
         except KeyboardInterrupt:
             print("\nHotkey session stopped.", file=sys.stderr)
         finally:
@@ -191,9 +262,50 @@ def run_hotkey(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_benchmark(args: argparse.Namespace) -> int:
+    if not args.allow_download:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.reference is not None and not words(args.reference):
+        raise ValueError("Reference must contain at least one word.")
+    print("Comparing raw Whisper transcripts; Qwen refinement is not used.")
+    print("First-call timing can include model loading or downloads; repeat timing is separate.")
+    failed = False
+    for model in args.models:
+        print(f"\n--- {model} ---", flush=True)
+        try:
+            result = benchmark_model(args.audio, model, runs=args.runs,
+                                     language=args.language, reference=args.reference)
+        except Exception as exc:
+            failed = True
+            print(f"Benchmark failed for {model}: {exc}", file=sys.stderr)
+            continue
+        first = result.runs[0]
+        print(f"Audio: {result.audio_seconds:.2f}s | First call: {first.elapsed_seconds:.2f}s")
+        if result.repeat_seconds is not None:
+            print(f"Average repeat call: {result.repeat_seconds:.2f}s")
+        print(f"Real-time factor: {result.realtime_factor:.3f}x (lower is faster)")
+        if result.error_rate is not None:
+            print(f"Mean word error rate: {result.error_rate:.1%} (lower is better)")
+        for index, run in enumerate(result.runs, 1):
+            print(f"Run {index} ({run.language or 'unknown'}): {run.text}")
+    return int(failed)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "benchmark":
+            return run_benchmark(args)
+        if args.command == "refine":
+            try:
+                edited = refine_text(args.text, args.refine_model)
+                print(edited.text)
+                print(f"Refinement: {edited.elapsed_seconds:.2f}s", file=sys.stderr)
+                return 0
+            except RefinementError as exc:
+                print(args.text)
+                print(f"Refinement skipped: {exc}", file=sys.stderr)
+                return 1
         if args.command == "devices":
             import sounddevice as sd
             print(sd.query_devices())
@@ -203,10 +315,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Saved {path}")
             return 0
         if args.command == "transcribe":
-            emit_transcription(transcribe_path(args.audio, args))
+            emit_transcription(transcribe_path(args.audio, args), show_raw=args.show_raw)
             return 0
         if args.command == "dictate":
-            emit_transcription(dictate_once(args), copy=args.copy)
+            emit_transcription(dictate_once(args), copy=args.copy, show_raw=args.show_raw)
             return 0
         if args.command == "session":
             return run_session(args)

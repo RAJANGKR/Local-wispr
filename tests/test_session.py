@@ -62,7 +62,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(run_session(args), 0)
             self.assertEqual(dictate.call_count, 2)
             self.assertEqual(emit.call_count, 2)
-            emit.assert_called_with(results[1], copy=True)
+            emit.assert_called_with(results[1], copy=True, show_raw=False)
 
     def test_clipboard_copy_passes_text_without_shell(self):
         with patch("dictation.clipboard.subprocess.run") as run:

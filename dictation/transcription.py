@@ -14,6 +14,9 @@ class Transcription:
     text: str
     language: str | None
     elapsed_seconds: float
+    raw_text: str | None = None
+    refinement_seconds: float | None = None
+    refinement_error: str | None = None
 
 
 def transcribe_audio(
