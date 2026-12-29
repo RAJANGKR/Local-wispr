@@ -11,6 +11,7 @@ dependencies = [
     "mlx-whisper",
     "scipy>=1.17.1",  # Avoid older macOS 27-incompatible PROPACK wheels.
     "sounddevice",
+    "certifi",  # Trusted HTTPS certificates for optional Gemini refinement.
 ]
 
 [project.scripts]

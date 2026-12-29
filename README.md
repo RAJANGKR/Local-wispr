@@ -430,3 +430,54 @@ macOS ICNS file live in `native/assets/`. Regenerate them if the artwork changes
 The desktop build copies the ICNS into the app's Resources directory and
 registers it through `CFBundleIconFile` in Info.plist. The packaged build
 inherits this icon; no additional image-generation dependencies are needed.
+
+## Milestone 14 — hybrid refinement and everyday dictation
+
+VoiceDock 0.3.0 keeps microphone capture and Whisper recognition local.
+The desktop app defaults to local Qwen refinement; choose Gemini explicitly in
+Settings → Text refinement to use online editing instead. If the cloud request
+fails (including missing API key, network failure, quota, blocked or invalid
+output), VoiceDock tries the selected local Ollama model. If both fail, it
+returns the original Whisper transcript and shows the actual fallback outcome.
+
+### Configure Gemini
+
+1. Create an API key at https://aistudio.google.com/api-keys (check model
+   availability and free-tier limits for your project).
+2. In VoiceDock → Settings → Text refinement, turn refinement on and select
+   **Gemini (online, with local fallback)**.
+3. Paste the API key into the secure field and click **Save key**. It is
+   stored in your macOS Keychain, never the project or UserDefaults.
+4. The default model is `gemini-helium`; replace the model ID in Settings
+   if your project requires another compatible Gemini model.
+5. Click **Test Gemini** to verify a real edit with a fixed sample sentence.
+   Only then test a normal dictation.
+
+Gemini is not fully local. Only the current transcript, with known literal
+numbers, URLs and email addresses replaced by reversible placeholders, is sent
+to Google's HTTPS endpoint. The rest of the transcript may contain personal
+information. No audio or saved history is sent. Google's free tier has quotas;
+content may be used to improve products under its terms. Use local mode for
+confidential dictation. See https://ai.google.dev/gemini-api/docs/pricing.
+VoiceDock does not enable billing, download models, or automatically upload
+anything when local mode is selected.
+
+Additional features:
+- Language picker: auto-detection, English, Hindi, Marathi; Whisper still runs
+  on-device. Language selection is not translation and accuracy varies.
+- Natural, professional and structured writing styles for both editors.
+- Raw Whisper transcript available beneath new refined history entries, with
+  Copy original; export saved final transcripts as a local UTF-8 text file.
+  Existing history is preserved; older entries have no saved raw transcript.
+
+The new HTTPS adapter is `dictation/gemini.py`; the existing worker routes
+requests and validates outputs. `native/GeminiCredentials.swift` uses Apple's
+Security framework and sends the key only through the private worker pipe.
+The bundled certifi CA store verifies the TLS connection. No new model weights
+or paid SDK are required.
+
+Test with `python -m unittest discover -s tests` and
+`./scripts/test-desktop.sh`, then rebuild the personal app using
+`python scripts/package-desktop.py`. The live Gemini and Microphone/Metal
+checks require the installed app, user permissions, internet for Gemini and
+the user's own key.

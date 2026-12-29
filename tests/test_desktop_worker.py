@@ -107,3 +107,80 @@ class DesktopWorkerTests(TestCase):
         self.assertIn("Microphone unavailable", messages[-1]["message"])
         transcribe.assert_not_called()
         self.assertFalse(worker.active)
+
+    def run_dictation(self, worker, recording, completed, **settings):
+        worker.command({"action": "start", **settings})
+        self.assertTrue(recording.wait(2))
+        worker.command({"action": "stop"})
+        self.assertTrue(completed.wait(2))
+        worker.thread.join(2)
+
+    def test_gemini_success_actual_provider_and_original(self):
+        worker, recording, completed, messages, _, _, local = self.make_worker()
+        worker.gemini = Mock(return_value=Refinement("Hello!", 0.3))
+        self.run_dictation(worker, recording, completed, provider="gemini",
+                           gemini_key="fake-key", gemini_model="gemini-helium", style="structured")
+        worker.gemini.assert_called_once_with("Um, hello.", "gemini-helium", "fake-key", style="structured")
+        local.assert_not_called()
+        result = messages[-1]
+        self.assertEqual(result["raw_text"], "Um, hello.")
+        self.assertEqual(result["text"], "Hello!")
+        self.assertEqual(result["refinement_provider"], "gemini")
+        self.assertEqual(result["refinement_model"], "gemini-helium")
+        self.assertNotIn("fake-key", str(messages))
+
+    def test_gemini_failure_falls_back_to_local_with_explanation(self):
+        worker, recording, completed, messages, _, _, local = self.make_worker()
+        worker.gemini = Mock(side_effect=RefinementError("Gemini unavailable."))
+        self.run_dictation(worker, recording, completed, provider="gemini", gemini_key="fake-key")
+        local.assert_called_once()
+        result = messages[-1]
+        self.assertEqual(result["text"], "Hello.")
+        self.assertEqual(result["refinement_provider"], "local")
+        self.assertIn("Gemini unavailable", result["fallback_reason"])
+        self.assertIsNone(result["warning"])
+        self.assertEqual([m["provider"] for m in messages if m["event"] == "refining"], ["gemini", "local"])
+
+    def test_both_editors_fail_original_survives(self):
+        worker, recording, completed, messages, *_ = self.make_worker(
+            Mock(side_effect=RefinementError("Ollama unavailable.")))
+        worker.gemini = Mock(side_effect=RefinementError("Gemini unavailable."))
+        self.run_dictation(worker, recording, completed, provider="gemini")
+        self.assertEqual(messages[-1]["text"], "Um, hello.")
+        self.assertIsNone(messages[-1]["refinement_provider"])
+        self.assertIn("Ollama unavailable", messages[-1]["warning"])
+
+    def test_local_mode_never_calls_cloud_even_if_key_provided(self):
+        worker, recording, completed, messages, _, _, local = self.make_worker()
+        worker.gemini = Mock()
+        self.run_dictation(worker, recording, completed, provider="local", gemini_key="fake-key")
+        worker.gemini.assert_not_called()
+        local.assert_called_once()
+        self.assertEqual(messages[-1]["refinement_provider"], "local")
+
+    def test_disabled_refinement_never_sends_to_cloud_or_local(self):
+        worker, recording, completed, messages, _, _, local = self.make_worker()
+        worker.gemini = Mock()
+        self.run_dictation(worker, recording, completed, provider="gemini", refine=False)
+        worker.gemini.assert_not_called()
+        local.assert_not_called()
+        self.assertEqual(messages[-1]["text"], "Um, hello.")
+
+    def test_language_and_local_style_forwarded(self):
+        worker, recording, completed, messages, paths, transcribe, local = self.make_worker()
+        self.run_dictation(worker, recording, completed, language="mr", style="professional")
+        transcribe.assert_called_once_with(paths[0], model=SMALL_MODEL, language="mr")
+        local.assert_called_once_with("Um, hello.", "qwen3:4b", style="professional")
+
+    def test_connection_test_uses_fixed_example_and_no_microphone(self):
+        worker, recording, _, messages, _, transcribe, local = self.make_worker()
+        worker.gemini = Mock(return_value=Refinement("This is a VoiceDock connection test.", 0.1))
+        worker.command({"action": "test_gemini", "gemini_key": "fake-test-api-key", "gemini_model": "gemini-helium"})
+        worker.thread.join(2)
+        self.assertEqual(messages[-1]["event"], "gemini_test")
+        self.assertTrue(messages[-1]["ok"])
+        self.assertFalse(recording.is_set())
+        transcribe.assert_not_called()
+        local.assert_not_called()
+        self.assertIn("connection test", worker.gemini.call_args.args[0])
+        self.assertNotIn("fake-test-api-key", str(messages))

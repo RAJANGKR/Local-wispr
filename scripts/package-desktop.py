@@ -89,14 +89,15 @@ def smoke_test(runtime: Path, scratch: Path):
     code = """
 import sys
 from pathlib import Path
-import ssl, wave
+import ssl, wave, certifi
 import dictation, numpy, scipy.signal, scipy.sparse.linalg, sounddevice
 import importlib.util
 assert Path(dictation.__file__).is_relative_to(Path(sys.prefix)), dictation.__file__
 assert Path(numpy.__file__).is_relative_to(Path(sys.prefix)), numpy.__file__
 assert Path(importlib.util.find_spec("mlx_whisper").origin).is_relative_to(Path(sys.prefix))
 print('Embedded Python:', sys.executable)
-print('Embedded CPU dependencies imported successfully.')
+ssl.create_default_context(cafile=certifi.where())
+print('Embedded CPU dependencies and TLS trust store verified.')
 try:
     import mlx_whisper
     print('Embedded MLX imported successfully.')

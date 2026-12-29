@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import Security
+import UniformTypeIdentifiers
 import SwiftUI
 
 // All view state and Accessibility calls are managed on the main thread.
@@ -13,6 +15,10 @@ struct DictationEntry: Codable, Identifiable {
     let refinementWarning: String?
     let refinementModel: String?
     let refinementAttempts: Int?
+    let rawText: String?
+    let language: String?
+    let refinementProvider: String?
+    let fallbackReason: String?
     var wordCount: Int { text.split(whereSeparator: { $0.isWhitespace }).count }
     var totalSeconds: Double { engineSeconds + (refinementSeconds ?? 0) }
 }
@@ -54,6 +60,29 @@ final class DesktopBackend: ObservableObject {
     @Published var refinementModel: String {
         didSet { defaults.set(refinementModel, forKey: "refinementModel") }
     }
+    @Published var provider: String {
+        didSet { defaults.set(provider, forKey: "refinementProvider") }
+    }
+    @Published var geminiModel: String {
+        didSet {
+            defaults.set(geminiModel, forKey: "geminiModel")
+            if geminiModel != oldValue {
+                geminiTestSucceeded = nil
+                geminiStatus = hasGeminiKey ? "Model changed. Test the connection again." : "Save your API key first."
+            }
+        }
+    }
+    @Published var language: String {
+        didSet { defaults.set(language, forKey: "speechLanguage") }
+    }
+    @Published var writingStyle: String {
+        didSet { defaults.set(writingStyle, forKey: "writingStyle") }
+    }
+    @Published private(set) var geminiStatus = "Save your API key, then test the connection."
+    @Published private(set) var testingGemini = false
+    @Published private(set) var geminiTestSucceeded: Bool?
+    @Published private(set) var hasGeminiKey = false
+    @Published private(set) var activeRefinementProvider = "local"
     @Published var autoPaste: Bool {
         didSet { defaults.set(autoPaste, forKey: "autoPaste") }
     }
@@ -80,6 +109,7 @@ final class DesktopBackend: ObservableObject {
     private var handler: EventHandlerRef?
     private let inserter = TextInserter()
     var onStateChange: (() -> Void)?
+    var cloudEnabled: Bool { refine && provider == "gemini" }
     var packaged: Bool {
         guard let resources = Bundle.main.resourceURL else { return false }
         return FileManager.default.fileExists(atPath: resources.appendingPathComponent("PythonRuntime/bin/python3.13").path)
@@ -92,6 +122,12 @@ final class DesktopBackend: ObservableObject {
         refine = UserDefaults.standard.object(forKey: "refine") as? Bool ?? true
         refinementModel = UserDefaults.standard.string(forKey: "refinementModel") == "qwen3:1.7b"
             ? "qwen3:1.7b" : "qwen3:4b"
+        provider = UserDefaults.standard.string(forKey: "refinementProvider") == "gemini" ? "gemini" : "local"
+        geminiModel = UserDefaults.standard.string(forKey: "geminiModel") ?? "gemini-helium"
+        let savedLanguage = UserDefaults.standard.string(forKey: "speechLanguage") ?? "auto"
+        language = ["auto", "en", "hi", "mr"].contains(savedLanguage) ? savedLanguage : "auto"
+        let savedStyle = UserDefaults.standard.string(forKey: "writingStyle") ?? "clean"
+        writingStyle = ["clean", "professional", "structured"].contains(savedStyle) ? savedStyle : "clean"
         autoPaste = UserDefaults.standard.object(forKey: "autoPaste") as? Bool ?? true
         saveHistory = UserDefaults.standard.object(forKey: "saveHistory") as? Bool ?? true
         showIndicator = UserDefaults.standard.object(forKey: "showIndicator") as? Bool ?? true
@@ -164,6 +200,11 @@ final class DesktopBackend: ObservableObject {
                 self.output = nil
                 self.input = nil
                 self.process = nil
+                if self.testingGemini {
+                    self.testingGemini = false
+                    self.geminiTestSucceeded = false
+                    self.geminiStatus = "Engine stopped during the connection test."
+                }
                 let feedback = self.phase.busy
                     ? DictationFeedback(title: "Dictation interrupted", detail: "Engine stopped", warning: true) : nil
                 self.setPhase(.unavailable, "The Python engine stopped. Use Restart engine to try again.", feedback: feedback)
@@ -201,7 +242,15 @@ final class DesktopBackend: ObservableObject {
                 setPhase(.recording, "Speak naturally. Press the shortcut again to finish.")
             }
         case "transcribing": setPhase(.transcribing, "Whisper is turning your voice into text.")
-        case "refining": setPhase(.refining, "Qwen is editing the transcript locally.")
+        case "refining":
+            activeRefinementProvider = event["provider"] as? String ?? "local"
+            setPhase(.refining, activeRefinementProvider == "gemini"
+                     ? "Gemini is editing the transcript online." : "Qwen is editing the transcript locally.")
+        case "gemini_test":
+            testingGemini = false
+            geminiTestSucceeded = event["ok"] as? Bool ?? false
+            geminiStatus = event["message"] as? String ?? "Connection test finished."
+            onStateChange?()
         case "error":
             targetStatus = "manual"
             setPhase(.ready, event["message"] as? String ?? "Dictation failed.",
@@ -224,11 +273,19 @@ final class DesktopBackend: ObservableObject {
             if send(["action": "stop"]) { setPhase(.finishing, "Finishing the recording…") }
             return
         }
-        guard phase == .ready else { return }
+        guard phase == .ready, !testingGemini else { return }
         let external = NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier
         targetStatus = global && autoPaste && external ? inserter.capture() : "manual"
-        if send(["action": "start", "model": model, "refine": refine,
-                 "refinement_model": refinementModel, "vocabulary": vocabulary]) {
+        var request: [String: Any] = ["action": "start", "model": model, "refine": refine,
+                                      "refinement_model": refinementModel, "vocabulary": vocabulary,
+                                      "provider": provider, "language": language, "style": writingStyle,
+                                      "gemini_model": geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)]
+        // Only an explicitly selected cloud provider gets the key; send over
+        // the private child-process pipe, never via arguments or preferences.
+        if cloudEnabled {
+            request["gemini_key"] = GeminiCredentials.load().0 ?? ""
+        }
+        if send(request) {
             setPhase(.recording, "Opening the microphone…")
         }
     }
@@ -246,7 +303,11 @@ final class DesktopBackend: ObservableObject {
                                    refinementSeconds: message["refinement_seconds"] as? Double,
                                    refinementWarning: message["warning"] as? String,
                                    refinementModel: message["refinement_model"] as? String,
-                                   refinementAttempts: message["refinement_attempts"] as? Int)
+                                   refinementAttempts: message["refinement_attempts"] as? Int,
+                                   rawText: message["raw_text"] as? String,
+                                   language: message["language"] as? String,
+                                   refinementProvider: message["refinement_provider"] as? String,
+                                   fallbackReason: message["fallback_reason"] as? String)
         latest = entry
         if saveHistory {
             entries.insert(entry, at: 0)
@@ -284,12 +345,96 @@ final class DesktopBackend: ObservableObject {
             feedbackWarning = true
         }
         var feedbackDetail = "\(entry.wordCount) words · \(String(format: "%.1f", entry.totalSeconds))s processing"
+        if let fallback = entry.fallbackReason {
+            outcome += " Gemini unavailable: \(fallback)"
+            if entry.refinementProvider == "local" {
+                outcome += " Refined locally instead."
+                feedbackDetail = "Gemini unavailable · local Qwen used"
+                feedbackWarning = true
+            }
+        }
         if let warning = message["warning"] as? String {
             outcome += " Refinement skipped: \(warning)"
             feedbackDetail = "Refinement skipped · raw transcript preserved"
             feedbackWarning = true
         }
         setPhase(.ready, outcome, feedback: DictationFeedback(title: feedbackTitle, detail: feedbackDetail, warning: feedbackWarning))
+    }
+
+    func refreshGeminiKey() {
+        let (key, status) = GeminiCredentials.load()
+        hasGeminiKey = key != nil
+        geminiStatus = hasGeminiKey ? "API key saved in macOS Keychain." :
+            status == errSecItemNotFound ? "No API key saved." : "API key unavailable. Save a valid key or unlock Keychain."
+        geminiTestSucceeded = nil
+    }
+
+    func saveGeminiKey(_ draft: String) -> Bool {
+        let key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard GeminiCredentials.valid(key) else {
+            geminiStatus = "Enter a valid API key."
+            geminiTestSucceeded = false
+            return false
+        }
+        let result = GeminiCredentials.save(key)
+        if result == errSecSuccess {
+            hasGeminiKey = true
+            geminiStatus = "API key saved securely. Test the connection before dictating."
+            geminiTestSucceeded = nil
+            return true
+        }
+        geminiStatus = "Could not save key to macOS Keychain (\(result))."
+        geminiTestSucceeded = false
+        return false
+    }
+
+    func removeGeminiKey() {
+        let result = GeminiCredentials.remove()
+        if result == errSecSuccess {
+            hasGeminiKey = false
+            provider = "local"
+            geminiStatus = "API key removed. Local refinement selected."
+            geminiTestSucceeded = nil
+        } else {
+            geminiStatus = "Could not remove the key from Keychain (\(result))."
+            geminiTestSucceeded = false
+        }
+    }
+
+    func testGemini() {
+        guard phase == .ready, !testingGemini else { return }
+        guard let key = GeminiCredentials.load().0 else {
+            hasGeminiKey = false
+            geminiStatus = "Save an API key first."
+            geminiTestSucceeded = false
+            return
+        }
+        testingGemini = true
+        geminiStatus = "Testing Gemini with a short sample (no dictation sent)…"
+        geminiTestSucceeded = nil
+        onStateChange?()
+        if !send(["action": "test_gemini", "gemini_model": geminiModel.trimmingCharacters(in: .whitespacesAndNewlines), "gemini_key": key]) {
+            testingGemini = false
+            geminiStatus = "The Python engine is unavailable."
+            geminiTestSucceeded = false
+            onStateChange?()
+        }
+    }
+
+    func exportHistory() {
+        guard !entries.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "VoiceDock-history.txt"
+        panel.allowedContentTypes = [.plainText]
+        let formatter = ISO8601DateFormatter()
+        let content = entries.map { "\(formatter.string(from: $0.date))\n\($0.text)" }.joined(separator: "\n\n")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            status = "History exported."
+        } catch {
+            status = "Unable to export history."
+        }
     }
 
     @discardableResult

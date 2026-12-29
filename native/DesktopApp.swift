@@ -28,6 +28,8 @@ struct DesktopView: View {
     @State private var search = ""
     @State private var confirmClear = false
     @State private var copiedID: UUID?
+    @State private var keyDraft = ""
+    @State private var confirmRemoveKey = false
     var body: some View {
         HStack(spacing: 0) {
             sidebar
@@ -52,6 +54,10 @@ struct DesktopView: View {
             Button("Delete all", role: .destructive) { backend.clearHistory() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This removes history from this Mac. It does not clear the system clipboard.") }
+        .confirmationDialog("Remove the saved Gemini API key?", isPresented: $confirmRemoveKey, titleVisibility: .visible) {
+            Button("Remove key", role: .destructive) { backend.removeGeminiKey(); keyDraft = "" }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("VoiceDock will switch to local Qwen refinement.") }
     }
 
     private var sidebar: some View {
@@ -63,7 +69,7 @@ struct DesktopView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("VoiceDock").font(.system(size: 18, weight: .semibold))
-                    Text("Local dictation").font(.system(size: 11)).foregroundStyle(.white.opacity(0.58))
+                    Text("Voice workspace").font(.system(size: 11)).foregroundStyle(.white.opacity(0.58))
                 }
             }
             VStack(alignment: .leading, spacing: 7) {
@@ -94,7 +100,7 @@ struct DesktopView: View {
                     Circle().fill(backend.phase == .unavailable ? .orange : mint).frame(width: 7, height: 7)
                     Text(backend.phase == .unavailable ? "Engine unavailable" : "On-device engine").font(.system(size: 12, weight: .medium))
                 }
-                Text("Whisper + Ollama").font(.system(size: 11)).foregroundStyle(.white.opacity(0.52))
+                Text(backend.cloudEnabled ? "Whisper + Gemini" : backend.refine ? "Whisper + Ollama" : "Whisper only").font(.system(size: 11)).foregroundStyle(.white.opacity(0.52))
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -115,13 +121,13 @@ struct DesktopView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(page == .home ? "Your voice workspace" : page.rawValue)
                     .font(.system(size: 30, weight: .semibold)).foregroundStyle(ink)
-                Text(page == .home ? "Dictate anywhere on your Mac." : page == .history ? "Find and reuse your saved dictations." : "Make local dictation work the way you want.")
+                Text(page == .home ? "Dictate anywhere on your Mac." : page == .history ? "Find and reuse your saved dictations." : "Make dictation work the way you want.")
                     .font(.system(size: 13)).foregroundStyle(muted)
             }
             Spacer()
             HStack(spacing: 6) {
-                Image(systemName: "lock.shield")
-                Text("Local processing")
+                Image(systemName: backend.cloudEnabled ? "cloud" : "lock.shield")
+                Text(backend.cloudEnabled ? "Cloud text refinement" : "Local processing")
             }.font(.system(size: 11, weight: .medium)).foregroundStyle(ink)
                 .padding(.vertical, 7).padding(.horizontal, 10)
                 .background(Color.white, in: Capsule())
@@ -147,7 +153,7 @@ struct DesktopView: View {
                         } else {
                             actionButton(backend.phase == .recording ? "Stop recording" : "Start recording",
                                          icon: backend.phase == .recording ? "stop.fill" : "mic.fill") { backend.toggle() }
-                                .disabled(backend.phase != .ready && backend.phase != .recording)
+                                .disabled(backend.testingGemini || (backend.phase != .ready && backend.phase != .recording))
                         }
                         if backend.shortcutAvailable {
                             Text("⌃ ⇧ Space").font(.system(size: 12, weight: .medium, design: .monospaced))
@@ -234,6 +240,9 @@ struct DesktopView: View {
                 }
                 .padding(12).background(.white, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(cardBorder))
+                Button { backend.exportHistory() } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }.disabled(backend.entries.isEmpty)
                 Button("Clear history", role: .destructive) { confirmClear = true }
                     .disabled(backend.entries.isEmpty)
             }
@@ -272,10 +281,29 @@ struct DesktopView: View {
                 Text("\(entry.wordCount) words  ·  \(String(format: "%.1f", entry.totalSeconds))s processing")
                     .font(.system(size: 11)).foregroundStyle(muted)
                 if let refinementSeconds = entry.refinementSeconds {
-                    let modelLabel = entry.refinementModel == "qwen3:1.7b" ? "Qwen 1.7B" : "Qwen 4B"
+                    let modelLabel = entry.refinementProvider == "gemini" ? (entry.refinementModel ?? "Gemini") :
+                        entry.refinementModel == "qwen3:1.7b" ? "Qwen 1.7B" :
+                        entry.refinementWarning == nil ? "Qwen 4B" : "Refinement attempt"
                     Text(String(format: "Whisper %.2fs · %@ %.2fs", entry.engineSeconds, modelLabel, refinementSeconds)
-                         + (entry.refinementAttempts == 2 ? " · 2 attempts" : ""))
+                         + (entry.fallbackReason != nil ? " (includes cloud attempt)" :
+                            entry.refinementAttempts == 2 ? " · 2 attempts" : ""))
                         .font(.system(size: 11)).foregroundStyle(muted)
+                }
+                if let language = entry.language {
+                    Text("Language: \(Locale.current.localizedString(forLanguageCode: language) ?? language)")
+                        .font(.system(size: 11)).foregroundStyle(muted)
+                }
+                if let reason = entry.fallbackReason {
+                    Label(entry.refinementProvider == "local" ? "Gemini unavailable · local Qwen used" : "Gemini unavailable", systemImage: "arrow.triangle.branch")
+                        .font(.system(size: 11)).foregroundStyle(.orange).help(reason)
+                }
+                if let raw = entry.rawText, raw != entry.text {
+                    DisclosureGroup("Original Whisper transcript") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(raw).font(.system(size: 13)).textSelection(.enabled)
+                            Button("Copy original") { backend.copy(raw) }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+                    }.font(.system(size: 12)).foregroundStyle(muted)
                 }
                 if let warning = entry.refinementWarning {
                     Label("Whisper only · refinement skipped", systemImage: "exclamationmark.circle")
@@ -330,6 +358,14 @@ struct DesktopView: View {
                         Text("Small · higher accuracy").tag("mlx-community/whisper-small-mlx")
                         Text("Tiny · lower latency").tag("mlx-community/whisper-tiny")
                     }.disabled(backend.phase.busy)
+                    Picker("Spoken language", selection: $backend.language) {
+                        Text("Auto-detect / mixed speech").tag("auto")
+                        Text("English").tag("en")
+                        Text("Hindi").tag("hi")
+                        Text("Marathi").tag("mr")
+                    }.disabled(backend.phase.busy)
+                    Text("Select your primary spoken language for better recognition. Auto-detect is best for mixed speech; accuracy varies by model.")
+                        .font(.system(size: 12)).foregroundStyle(muted)
                     Text("Uses models already cached on this Mac. No model downloads from the app.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                 }
@@ -349,18 +385,64 @@ struct DesktopView: View {
                 }
             }
             settingsCard("Text refinement", icon: "wand.and.stars") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Toggle("Refine transcripts with Qwen3", isOn: $backend.refine).toggleStyle(.switch).disabled(backend.phase.busy)
-                    Picker("Refinement model", selection: $backend.refinementModel) {
+                VStack(alignment: .leading, spacing: 11) {
+                    Toggle("Refine transcripts", isOn: $backend.refine).toggleStyle(.switch)
+                    Picker("Engine", selection: $backend.provider) {
+                        Text("Local Qwen (offline)").tag("local")
+                        Text("Gemini (online, with local fallback)").tag("gemini")
+                    }.disabled(!backend.refine)
+                    if backend.provider == "gemini" {
+                        Label("Only the current transcript is sent to Google's API. Audio and saved history stay on this Mac. Free-tier requests may be used to improve Google's products. Use local mode for sensitive dictation.", systemImage: "cloud")
+                            .font(.system(size: 12)).foregroundStyle(.orange)
+                        TextField("Gemini model ID", text: $backend.geminiModel)
+                            .textFieldStyle(.roundedBorder)
+                            .help("Use a currently available model ID from Google AI Studio.")
+                        HStack {
+                            SecureField("Paste your Gemini API key", text: $keyDraft)
+                                .textFieldStyle(.roundedBorder)
+                            Button("Save key") {
+                                if backend.saveGeminiKey(keyDraft) { keyDraft = "" }
+                            }.disabled(keyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        HStack(spacing: 10) {
+                            Button("Get API key") {
+                                if let url = URL(string: "https://aistudio.google.com/api-keys") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            Button("Test Gemini") { backend.testGemini() }
+                                .disabled(!backend.hasGeminiKey || backend.phase != .ready || backend.testingGemini)
+                            Button("Remove key", role: .destructive) { confirmRemoveKey = true }
+                                .disabled(!backend.hasGeminiKey)
+                            if backend.testingGemini { ProgressView().controlSize(.small) }
+                        }
+                        Text(backend.geminiStatus)
+                            .font(.system(size: 12))
+                            .foregroundStyle(backend.geminiTestSucceeded == false ? Color.orange : muted)
+                            .textSelection(.enabled)
+                        Divider()
+                    }
+                    Picker(backend.provider == "gemini" ? "Local fallback model" : "Local model", selection: $backend.refinementModel) {
                         Text("Qwen3 4B · balanced").tag("qwen3:4b")
                         Text("Qwen3 1.7B · lightweight").tag("qwen3:1.7b")
-                    }.disabled(!backend.refine || backend.phase.busy)
+                    }.disabled(!backend.refine)
                     if backend.refinementModel == "qwen3:1.7b" {
-                        Text("If not installed, run ollama pull qwen3:1.7b once in Terminal. The app does not download models.")
+                        Text("If not installed, run ollama pull qwen3:1.7b once in Terminal.")
                             .font(.system(size: 12)).foregroundStyle(muted)
                     }
-                    Text("Requires a running local Ollama server and the selected downloaded model. If refinement fails, Whisper's original transcript is used.")
+                    Picker("Writing style", selection: $backend.writingStyle) {
+                        Text("Natural · clean up speech").tag("clean")
+                        Text("Professional · polished wording").tag("professional")
+                        Text("Structured · paragraphs and lists").tag("structured")
+                    }.disabled(!backend.refine)
+                    Text("Local Qwen requires Ollama and a downloaded model. If the selected editor fails, VoiceDock keeps the original Whisper text.")
                         .font(.system(size: 12)).foregroundStyle(muted)
+                }
+                .disabled(backend.phase.busy || backend.testingGemini)
+                .onAppear { if backend.provider == "gemini" { backend.refreshGeminiKey() } }
+                .onChange(of: backend.provider) { _, selection in
+                    keyDraft = ""
+                    if selection == "gemini" { backend.refreshGeminiKey() }
                 }
             }
             settingsCard("Shortcut & insertion", icon: "keyboard") {
@@ -380,7 +462,7 @@ struct DesktopView: View {
             settingsCard("Privacy & history", icon: "lock.shield") {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Save dictation history on this Mac", isOn: $backend.saveHistory).toggleStyle(.switch)
-                    Text("Only the latest 250 saved transcripts are retained. Audio is temporary. Turning history off does not delete previous entries.")
+                    Text("Only the latest 250 saved transcripts are retained locally, including the original text for new dictations. Audio is temporary. Turning history off does not delete previous entries.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                     Button("Clear saved history", role: .destructive) { confirmClear = true }.disabled(backend.entries.isEmpty)
                 }
@@ -442,7 +524,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(label)
         let toggle = NSMenuItem(title: active ? "Stop dictation" : "Start dictation", action: #selector(toggleRecording), keyEquivalent: "")
         toggle.target = self
-        toggle.isEnabled = backend.phase == .ready || active
+        toggle.isEnabled = !backend.testingGemini && (backend.phase == .ready || active)
         menu.autoenablesItems = false
         menu.addItem(toggle)
         let show = NSMenuItem(title: "Open VoiceDock", action: #selector(showWindow), keyEquivalent: "")

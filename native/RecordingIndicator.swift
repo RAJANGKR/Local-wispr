@@ -8,7 +8,7 @@ private final class PassiveStatusPanel: NSPanel {
 }
 
 private enum IndicatorContent {
-    case working(phase: DictationPhase, startedAt: Date?, shortcut: Bool)
+    case working(phase: DictationPhase, startedAt: Date?, shortcut: Bool, provider: String)
     case feedback(DictationFeedback)
 }
 
@@ -20,7 +20,7 @@ private struct IndicatorView: View {
     var body: some View {
         HStack(spacing: 12) {
             switch content {
-            case let .working(phase, startedAt, shortcut):
+            case let .working(phase, startedAt, shortcut, provider):
                 if phase == .recording {
                     Image(systemName: startedAt == nil ? "mic" : "mic.fill")
                         .foregroundStyle(startedAt == nil ? accent : warm)
@@ -50,7 +50,7 @@ private struct IndicatorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(phase == .refining ? "Refining text" : phase == .transcribing ? "Transcribing" : "Finishing recording")
                             .font(.system(size: 13, weight: .semibold))
-                        Text(phase == .refining ? "Qwen is editing locally" : phase == .transcribing ? "Whisper is processing locally" : "Closing microphone")
+                        Text(phase == .refining ? (provider == "gemini" ? "Gemini is editing online" : "Qwen is editing locally") : phase == .transcribing ? "Whisper is processing locally" : "Closing microphone")
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.64))
                     }
                 }
@@ -94,7 +94,7 @@ final class RecordingIndicatorController {
 
         if backend.phase.busy {
             present(.working(phase: backend.phase, startedAt: backend.recordingStartedAt,
-                             shortcut: backend.shortcutAvailable))
+                             shortcut: backend.shortcutAvailable, provider: backend.activeRefinementProvider))
             wasBusy = true
         } else if wasBusy, let feedback = backend.feedback {
             wasBusy = false

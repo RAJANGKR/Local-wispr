@@ -23,6 +23,19 @@ Copy every literal number, URL and email exactly, in original order, including r
 Return only the edited text in the JSON field "text". Do not add commentary, greetings, or code fences.
 When uncertain about what was spoken, keep the original wording."""
 
+STYLE_PROMPTS = {
+    "clean": "Keep the speaker's natural tone.",
+    "professional": "Use polished, professional wording without changing meaning or adding a greeting or sign-off.",
+    "structured": "Use readable paragraphs or unnumbered bullet points when the speaker clearly lists items. Never add new items, headings or facts.",
+}
+
+
+def editing_prompt(style: str) -> str:
+    if style not in STYLE_PROMPTS:
+        raise RefinementError("Unknown writing style.")
+    return SYSTEM_PROMPT + "\n" + STYLE_PROMPTS[style]
+
+
 PROTECTED_PATTERN = re.compile(r"https?://[^\s<>]+|[\w.+-]+@[\w.-]+\.\w+|(?<!\w)\d+(?:[.,:/-]\d+)*(?!\w)", re.UNICODE)
 
 OUTPUT_SCHEMA = {
@@ -188,25 +201,26 @@ def request_edit(text: str, model: str, system_prompt: str, *,
     return edited["text"]
 
 
-def refine_text(text: str, model: str = DEFAULT_REFINEMENT_MODEL) -> Refinement:
+def refine_text(text: str, model: str = DEFAULT_REFINEMENT_MODEL, *, style: str = "clean") -> Refinement:
     text = text.strip()
     if not text:
         return Refinement("", 0.0)
     if len(text.encode("utf-8")) > MAX_INPUT_BYTES:
         raise RefinementError("Transcript is too long for the refinement limit.")
 
+    prompt = editing_prompt(style)
     started = perf_counter()
     require_local_model(model)
     responses = []
     try:
-        candidate = validate_edit(text, request_edit(text, model, SYSTEM_PROMPT, responses=responses))
+        candidate = validate_edit(text, request_edit(text, model, prompt, responses=responses))
     except ProtectedTokenError:
         # A bounded retry: hide the literals from the LLM, restore them in Python,
         # and still validate the completed text. Never accept a failed retry.
         masked, prefix, values = mask_protected_values(text)
         if len(masked.encode("utf-8")) > MAX_INPUT_BYTES:
             raise RefinementError("Protected-value retry exceeded the input limit.")
-        retry_prompt = SYSTEM_PROMPT + (
+        retry_prompt = prompt + (
             f"\nThe text may contain opaque markers beginning with {prefix}. "
             "They stand for literal values. Copy every marker verbatim, once each, "
             "in the same order. Do not invent, remove, alter or interpret any marker."

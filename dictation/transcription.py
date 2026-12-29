@@ -79,6 +79,6 @@ def transcribe_audio(
 
 
 def transcribe_recording(audio_path: Path, model: str = DEFAULT_MODEL,
-                         vocabulary: str = "") -> Transcription:
+                         vocabulary: str = "", language: str | None = None) -> Transcription:
     """Desktop recordings are already PCM; don't require an FFmpeg executable."""
-    return transcribe_audio(audio_path, model=model, vocabulary=vocabulary, recorded_pcm=True)
+    return transcribe_audio(audio_path, model=model, vocabulary=vocabulary, language=language, recorded_pcm=True)

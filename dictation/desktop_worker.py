@@ -9,17 +9,21 @@ from threading import Event, Lock, Thread
 from time import perf_counter
 
 from .audio import record_audio_until_stop
-from .refinement import DEFAULT_REFINEMENT_MODEL, LOCAL_MODELS, RefinementError, refine_text
+from .gemini import DEFAULT_GEMINI_MODEL, refine_gemini, valid_model, valid_key
+from .refinement import DEFAULT_REFINEMENT_MODEL, LOCAL_MODELS, STYLE_PROMPTS, RefinementError, refine_text
 from .transcription import DEFAULT_MODEL, SMALL_MODEL, transcribe_recording, vocabulary_prompt
+
+LANGUAGES = ("auto", "en", "hi", "mr")
 
 
 class DesktopWorker:
     def __init__(self, emit, *, record=record_audio_until_stop,
-                 transcribe=transcribe_recording, refine=refine_text):
+                 transcribe=transcribe_recording, refine=refine_text, gemini=refine_gemini):
         self.emit = emit
         self.record = record
         self.transcribe = transcribe
         self.refine = refine
+        self.gemini = gemini
         self.lock = Lock()
         self.stop = Event()
         self.active = False
@@ -30,18 +34,34 @@ class DesktopWorker:
         if action == "stop":
             self.stop.set()
             return
-        if action != "start":
+        if action not in ("start", "test_gemini"):
             return
-        model = message.get("model", SMALL_MODEL)
-        refinement = message.get("refine", True)
-        refinement_model = message.get("refinement_model", DEFAULT_REFINEMENT_MODEL)
-        vocabulary = message.get("vocabulary", "")
         with self.lock:
             if self.active:
                 return
+            if action == "test_gemini":
+                model = message.get("gemini_model", DEFAULT_GEMINI_MODEL)
+                key = message.get("gemini_key", "")
+                if not valid_model(model) or not valid_key(key):
+                    self.emit({"event": "gemini_test", "ok": False, "message": "Check API key and Gemini model ID."})
+                    return
+                self.active = True
+                self.thread = Thread(target=self.test_gemini, args=(model, key), daemon=True)
+                self.thread.start()
+                return
+            model = message.get("model", SMALL_MODEL)
+            refinement = message.get("refine", True)
+            refinement_model = message.get("refinement_model", DEFAULT_REFINEMENT_MODEL)
+            vocabulary = message.get("vocabulary", "")
+            provider = message.get("provider", "local")
+            style = message.get("style", "clean")
+            language = message.get("language", "auto")
+            gemini_model = message.get("gemini_model", DEFAULT_GEMINI_MODEL)
+            key = message.get("gemini_key", "") if provider == "gemini" and refinement else ""
             if (model not in (DEFAULT_MODEL, SMALL_MODEL) or not isinstance(refinement, bool)
-                    or refinement_model not in LOCAL_MODELS):
-                self.emit({"event": "error", "message": "Unsupported model settings."})
+                    or refinement_model not in LOCAL_MODELS or provider not in ("local", "gemini")
+                    or not isinstance(style, str) or style not in STYLE_PROMPTS or language not in LANGUAGES):
+                self.emit({"event": "error", "message": "Unsupported model or dictation settings."})
                 return
             try:
                 vocabulary_prompt(vocabulary)
@@ -50,10 +70,49 @@ class DesktopWorker:
                 return
             self.active = True
             self.stop.clear()
-            self.thread = Thread(target=self.run, args=(model, refinement, vocabulary, refinement_model), daemon=True)
+            self.thread = Thread(target=self.run, args=(
+                model, refinement, vocabulary, refinement_model, provider, style,
+                language, gemini_model, key), daemon=True)
             self.thread.start()
 
-    def run(self, model, refinement, vocabulary, refinement_model):
+    def test_gemini(self, model, key):
+        # Test only a fixed sample, never any saved or current dictation.
+        try:
+            self.gemini("Um, this is a VoiceDock connection test.", model, key, style="clean")
+            payload = {"event": "gemini_test", "ok": True, "message": "Gemini connection and editing test passed."}
+        except RefinementError as exc:
+            payload = {"event": "gemini_test", "ok": False, "message": str(exc)}
+        except Exception:
+            payload = {"event": "gemini_test", "ok": False, "message": "Gemini test failed unexpectedly."}
+        with self.lock:
+            self.active = False
+            self.emit(payload)
+
+    def edit(self, text, provider, local_model, gemini_model, key, style):
+        """Return the edited text, attempted timing and actual provider, or retain raw."""
+        started = perf_counter()
+        fallback = None
+        if provider == "gemini":
+            self.emit({"event": "refining", "provider": "gemini"})
+            try:
+                edited = self.gemini(text, gemini_model, key, style=style)
+                return edited, perf_counter() - started, "gemini", gemini_model, None, None
+            except RefinementError as exc:
+                fallback = str(exc)
+            except Exception:
+                fallback = "Gemini refinement failed unexpectedly."
+        self.emit({"event": "refining", "provider": "local"})
+        try:
+            options = {"style": style} if style != "clean" else {}
+            edited = self.refine(text, local_model, **options)
+            return edited, perf_counter() - started if fallback else edited.elapsed_seconds, "local", local_model, fallback, None
+        except RefinementError as exc:
+            return None, perf_counter() - started, None, None, fallback, str(exc)
+        except Exception:
+            return None, perf_counter() - started, None, None, fallback, "Local refinement failed unexpectedly."
+
+    def run(self, model, refinement, vocabulary, refinement_model, provider,
+            style, language, gemini_model, key):
         def wait_for_stop(finished):
             # The recorder invokes this callback only after opening its input stream.
             self.emit({"event": "recording"})
@@ -67,29 +126,26 @@ class DesktopWorker:
                 options = {"model": model}
                 if vocabulary:
                     options["vocabulary"] = vocabulary
+                if language != "auto":
+                    options["language"] = language
                 result = self.transcribe(path, **options)
-                text = result.text
-                warning = None
-                refinement_seconds = None
-                attempts = None
+                raw = text = result.text
+                warning = fallback = actual_provider = actual_model = None
+                refinement_seconds = attempts = None
                 if refinement and text:
-                    self.emit({"event": "refining"})
-                    started = perf_counter()
-                    try:
-                        edited = self.refine(text, refinement_model)
+                    edited, refinement_seconds, actual_provider, actual_model, fallback, warning = self.edit(
+                        text, provider, refinement_model, gemini_model, key, style)
+                    if edited is not None:
                         text = edited.text
-                        refinement_seconds = edited.elapsed_seconds
                         attempts = edited.profile.attempts if edited.profile is not None else None
-                    except RefinementError as exc:
-                        warning = str(exc)
-                        refinement_seconds = perf_counter() - started
-                payload = {"event": "result", "text": text,
+                payload = {"event": "result", "text": text, "raw_text": raw,
                            "language": result.language,
                            "engine_seconds": result.elapsed_seconds,
                            "refinement_seconds": refinement_seconds,
-                           "refinement_model": refinement_model if refinement_seconds is not None else None,
+                           "refinement_model": actual_model,
+                           "refinement_provider": actual_provider,
                            "refinement_attempts": attempts,
-                           "warning": warning}
+                           "fallback_reason": fallback, "warning": warning}
         except Exception as exc:
             payload = {"event": "error", "message": str(exc)}
         # Publish completion only after the temporary audio has been cleaned up.
@@ -114,9 +170,14 @@ def main():
         try:
             command = json.loads(line)
             if isinstance(command, dict):
-                worker.command(command)
+                try:
+                    worker.command(command)
+                finally:
+                    command.pop("gemini_key", None)
         except (ValueError, TypeError):
             continue
+        finally:
+            line = ""
     worker.stop.set()
     if worker.thread is not None:
         worker.thread.join(timeout=2)
