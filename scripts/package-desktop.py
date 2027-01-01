@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a relocatable Apple Silicon development app from the installed Python runtime.
 
-No downloads or model weights are copied. The bundle is for local testing
+Bundles pre-fetched offline TinyASR assets. The bundle is for local testing
 on compatible Macs; it is ad-hoc signed, not notarized.
 """
 from __future__ import annotations
@@ -90,21 +90,16 @@ def smoke_test(runtime: Path, scratch: Path):
 import sys
 from pathlib import Path
 import ssl, wave, certifi
-import dictation, numpy, scipy.signal, scipy.sparse.linalg, sounddevice
-import importlib.util
-assert Path(dictation.__file__).is_relative_to(Path(sys.prefix)), dictation.__file__
-assert Path(numpy.__file__).is_relative_to(Path(sys.prefix)), numpy.__file__
-assert Path(importlib.util.find_spec("mlx_whisper").origin).is_relative_to(Path(sys.prefix))
-print('Embedded Python:', sys.executable)
+import dictation, numpy, scipy.signal, sounddevice, tinyasr
+from dictation.tiny_engine import load, Preview, PACKS
+assert Path(dictation.__file__).is_relative_to(Path(sys.prefix))
+assert Path(tinyasr.__file__).is_relative_to(Path(sys.prefix))
 ssl.create_default_context(cafile=certifi.where())
-print('Embedded CPU dependencies and TLS trust store verified.')
-try:
-    import mlx_whisper
-    print('Embedded MLX imported successfully.')
-except ImportError as error:
-    if "No Metal device available" not in str(error):
-        raise
-    print('Deferred live MLX check: this execution context has no Metal device.')
+for code, pack in PACKS.items():
+    assert code in load(pack).languages
+preview = Preview(None, print)
+preview.close()
+print('Bundled TinyASR, language packs, microphone library and TLS verified.')
 """
     run(python, "-s", "-P", "-B", "-c", code, cwd=scratch, env=env)
     result = run(python, "-s", "-P", "-B", "-u", "-m", "dictation.desktop_worker",
@@ -137,7 +132,21 @@ def main():
         shutil.copytree(FRAMEWORK / "lib", runtime / "lib", symlinks=True, ignore=ignore_runtime)
         print("Copying installed dependency packages; excluding project links and bytecode caches…", flush=True)
         packages = runtime / "lib" / f"python{PYTHON_VERSION}" / "site-packages"
-        shutil.copytree(SITE, packages, symlinks=True, ignore=ignore_site)
+        packages.mkdir()
+        needed = {"numpy", "scipy", "av", "tinyasr", "platformdirs", "certifi",
+                  "sounddevice", "_sounddevice_data", "_sounddevice", "_cffi_backend",
+                  "cffi", "pycparser"}
+        for item in SITE.iterdir():
+            if item.name.split("-")[0].split(".")[0] not in needed:
+                continue
+            if item.is_dir():
+                shutil.copytree(item, packages / item.name, symlinks=True, ignore=ignore_site)
+            else:
+                shutil.copy2(item, packages / item.name)
+        assets = runtime.parent / "TinyASR"
+        assets.mkdir()
+        for name in ("en-ru-uk", "hi-mr-ur", "silero_vad", "tinylid"):
+            shutil.copy2(ROOT / "build" / "TinyASR" / (name + ".gz"), assets)
         shutil.copytree(ROOT / "dictation", packages / "dictation", symlinks=True, ignore=ignore_site)
         print("Relocating embedded library paths…", flush=True)
         relocate_framework(runtime)

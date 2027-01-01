@@ -1,6 +1,42 @@
-# Local Dictation Lab — Milestone 13
+# VoiceDock 0.4.0 — offline TinyASR
 
-An offline-first local speech-to-text CLI and native macOS menu-bar app (`VoiceDock`) for Apple Silicon Macs, powered by MLX Whisper with optional local Ollama text refinement, custom vocabulary hints, global hotkey capture, floating recording indicator, and standalone app packaging. This is an original project, not a copy of another application's UI.
+The Mac app uses TinyASR for live drafts and a full-context pass after stop.
+Only the final transcript enters optional Gemini or local Qwen editing, history
+and insertion. No audio is sent to either text editor. Select English, Hindi
+or Marathi for faster first words. Auto selects one language per recording.
+Vocabulary restores matching terms' capitalization. Cancel via Overview or
+the menu bar to discard a session. A 10-second microphone close timeout
+restarts the worker if closing stalls.
+
+## Build on Apple Silicon
+
+Use Python 3.13, the Swift command line tools and the local project directory.
+
+```sh
+python3.13 -m venv .venv313
+source .venv313/bin/activate
+python -m pip install -e .
+python scripts/fetch-tinyasr.py
+python scripts/package-desktop.py
+```
+
+The independent tinyasr 0.3.0 wheel includes a native Rust engine. The fetch
+script checks the two recognizers, Silero voice detector and TinyLID language
+detector against the wheel's pinned sizes and digests. Only setup needs internet.
+The packaged app includes all four assets. For development keep build/TinyASR.
+The adapter uses the pinned wheel's internal detector API for cross-pack language
+selection. Recheck this if upgrading the wheel. Optional legacy Whisper CLI
+models require the legacy extra and separate downloads.
+
+Quit VoiceDock, replace the copy in Applications with dist/VoiceDock.app, then
+run scripts/finish-tinyasr.sh to verify installed assets and remove the shared
+Hugging Face Whisper Tiny and Small caches. Other applications using those
+exact caches would have to download them again.
+
+## Earlier development milestones
+
+The following historical notes describe earlier Whisper builds. For today's
+installation use the instructions above.
 
 ## Setup
 

@@ -15,6 +15,28 @@ def response_for(text, reason="STOP"):
 
 
 class GeminiTests(unittest.TestCase):
+    def setUp(self):
+        proxies = patch("dictation.gemini.getproxies", return_value={})
+        proxies.start()
+        self.addCleanup(proxies.stop)
+
+    def test_tunnel_uses_google_as_tls_target(self):
+        from dictation.gemini import google_connection
+        with patch("dictation.gemini.getproxies", return_value={"https": "http://localhost:9876"}), patch("dictation.gemini.proxy_bypass", return_value=False), patch("dictation.gemini.HTTPSConnection") as conn:
+            google_connection()
+            self.assertEqual(conn.call_args.args, ("localhost", 9876))
+            conn.return_value.set_tunnel.assert_called_once_with(GEMINI_HOST, 443)
+
+    def test_errors_distinguish_network_stages(self):
+        import socket
+        import ssl
+        for error, expected in [(socket.gaierror(), "DNS"), (ssl.SSLCertVerificationError(), "certificate"), (TimeoutError(), "connecting")]:
+            with patch("dictation.gemini.HTTPSConnection") as conn:
+                conn.return_value.connect.side_effect = error
+                with self.assertRaisesRegex(RefinementError, expected):
+                    gemini_request("hello", DEFAULT_GEMINI_MODEL, FAKE_KEY, "editor")
+                conn.return_value.request.assert_not_called()
+
     def test_tls_fixed_host_header_and_prompt(self):
         response = MagicMock(status=200)
         response.read.return_value = json.dumps(response_for("Hi.")).encode()

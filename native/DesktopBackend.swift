@@ -48,9 +48,8 @@ final class DesktopBackend: ObservableObject {
     @Published private(set) var latest: DictationEntry?
     @Published private(set) var recordingStartedAt: Date?
     private(set) var feedback: DictationFeedback?
-    @Published var model: String {
-        didSet { defaults.set(model, forKey: "speechModel") }
-    }
+    @Published private(set) var preview = ""
+    private var closeTimer: DispatchWorkItem?
     @Published var vocabulary: String {
         didSet { defaults.set(vocabulary, forKey: "vocabulary") }
     }
@@ -108,6 +107,8 @@ final class DesktopBackend: ObservableObject {
     private var hotkey: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private let inserter = TextInserter()
+    @Published private(set) var insertionStatus = ""
+
     var onStateChange: (() -> Void)?
     var cloudEnabled: Bool { refine && provider == "gemini" }
     var packaged: Bool {
@@ -116,14 +117,12 @@ final class DesktopBackend: ObservableObject {
     }
 
     init() {
-        let stored = UserDefaults.standard.string(forKey: "speechModel")
-        model = stored == "mlx-community/whisper-tiny" ? stored! : "mlx-community/whisper-small-mlx"
         vocabulary = UserDefaults.standard.string(forKey: "vocabulary") ?? ""
         refine = UserDefaults.standard.object(forKey: "refine") as? Bool ?? true
         refinementModel = UserDefaults.standard.string(forKey: "refinementModel") == "qwen3:1.7b"
             ? "qwen3:1.7b" : "qwen3:4b"
         provider = UserDefaults.standard.string(forKey: "refinementProvider") == "gemini" ? "gemini" : "local"
-        geminiModel = UserDefaults.standard.string(forKey: "geminiModel") ?? "gemini-helium"
+        geminiModel = UserDefaults.standard.string(forKey: "geminiModel") ?? "gemini-3.5-flash-lite"
         let savedLanguage = UserDefaults.standard.string(forKey: "speechLanguage") ?? "auto"
         language = ["auto", "en", "hi", "mr"].contains(savedLanguage) ? savedLanguage : "auto"
         let savedStyle = UserDefaults.standard.string(forKey: "writingStyle") ?? "clean"
@@ -139,6 +138,17 @@ final class DesktopBackend: ObservableObject {
     }
 
     func setPhase(_ next: DictationPhase, _ message: String, feedback: DictationFeedback? = nil) {
+        closeTimer?.cancel()
+        closeTimer = nil
+        if next == .finishing {
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, self.phase == .finishing else { return }
+                self.cancelSession("Microphone did not close in time. Restarting…")
+            }
+            closeTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timer)
+        }
+        if next != .recording { preview = "" }
         phase = next
         status = message
         self.feedback = feedback
@@ -241,7 +251,12 @@ final class DesktopBackend: ObservableObject {
                 recordingStartedAt = Date()
                 setPhase(.recording, "Speak naturally. Press the shortcut again to finish.")
             }
-        case "transcribing": setPhase(.transcribing, "Whisper is turning your voice into text.")
+        case "preview":
+            if phase == .recording, let text = event["text"] as? String {
+                preview = text
+                onStateChange?()
+            }
+        case "transcribing": setPhase(.transcribing, "TinyASR is finalizing the transcript locally.")
         case "refining":
             activeRefinementProvider = event["provider"] as? String ?? "local"
             setPhase(.refining, activeRefinementProvider == "gemini"
@@ -268,6 +283,26 @@ final class DesktopBackend: ObservableObject {
         catch { setPhase(.unavailable, "Couldn't communicate with Python."); return false }
     }
 
+    func cancelSession(_ reason: String = "Dictation discarded. Restarting…") {
+        guard phase.busy, let child = process else { return }
+        targetStatus = "manual"
+        output?.readabilityHandler = nil
+        process = nil  // Ignore every queued event from the cancelled worker.
+        try? input?.close()
+        input = nil
+        output = nil
+        setPhase(.starting, reason)
+        child.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.startEngine() }
+        }
+        if child.isRunning {
+            child.terminate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            }
+        } else { startEngine() }
+    }
+
     func toggle(global: Bool = false) {
         if phase == .recording {
             if send(["action": "stop"]) { setPhase(.finishing, "Finishing the recording…") }
@@ -276,7 +311,7 @@ final class DesktopBackend: ObservableObject {
         guard phase == .ready, !testingGemini else { return }
         let external = NSWorkspace.shared.frontmostApplication?.processIdentifier != ProcessInfo.processInfo.processIdentifier
         targetStatus = global && autoPaste && external ? inserter.capture() : "manual"
-        var request: [String: Any] = ["action": "start", "model": model, "refine": refine,
+        var request: [String: Any] = ["action": "start", "model": "tinyasr", "refine": refine,
                                       "refinement_model": refinementModel, "vocabulary": vocabulary,
                                       "provider": provider, "language": language, "style": writingStyle,
                                       "gemini_model": geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)]
@@ -317,8 +352,10 @@ final class DesktopBackend: ObservableObject {
         var outcome = "Copied to clipboard."
         var feedbackTitle = "Copied to clipboard"
         var feedbackWarning = false
+        var pasteReason = targetStatus
         if targetStatus == "captured" {
             let result = inserter.insert(text, deadline: Date().timeIntervalSince1970 + 3)
+            pasteReason = result
             switch result {
             case "inserted":
                 outcome = "Inserted into the original field."
@@ -345,17 +382,23 @@ final class DesktopBackend: ObservableObject {
             feedbackWarning = true
         }
         var feedbackDetail = "\(entry.wordCount) words · \(String(format: "%.1f", entry.totalSeconds))s processing"
+        if feedbackTitle == "Copied to clipboard", pasteReason != "manual" {
+            let reason = TextInserter.explanation(pasteReason)
+            outcome = "Copied to clipboard. " + reason
+            feedbackDetail = reason
+            feedbackWarning = true
+        }
         if let fallback = entry.fallbackReason {
             outcome += " Gemini unavailable: \(fallback)"
             if entry.refinementProvider == "local" {
                 outcome += " Refined locally instead."
-                feedbackDetail = "Gemini unavailable · local Qwen used"
+                if !feedbackWarning { feedbackDetail = "Gemini unavailable · local Qwen used" }
                 feedbackWarning = true
             }
         }
         if let warning = message["warning"] as? String {
             outcome += " Refinement skipped: \(warning)"
-            feedbackDetail = "Refinement skipped · raw transcript preserved"
+            if !feedbackWarning { feedbackDetail = "Refinement skipped · raw transcript preserved" }
             feedbackWarning = true
         }
         setPhase(.ready, outcome, feedback: DictationFeedback(title: feedbackTitle, detail: feedbackDetail, warning: feedbackWarning))
@@ -445,7 +488,7 @@ final class DesktopBackend: ObservableObject {
 
     func authorize() {
         let result = inserter.authorize()
-        status = result == "authorized" ? "Accessibility permission granted." : "Enable VoiceDock in System Settings › Privacy & Security › Accessibility."
+        insertionStatus = result == "authorized" ? "Accessibility permission granted." : "Enable VoiceDock in System Settings › Privacy & Security › Accessibility."
     }
 
     func registerShortcut() {

@@ -6,13 +6,17 @@ build-backend = "setuptools.build_meta"
 name = "local-dictation-lab"
 version = "0.1.0"
 description = "A local speech-to-text prototype for Apple Silicon Macs."
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
-    "mlx-whisper",
+    "tinyasr==0.3.0",
+    "numpy",
     "scipy>=1.17.1",  # Avoid older macOS 27-incompatible PROPACK wheels.
     "sounddevice",
     "certifi",  # Trusted HTTPS certificates for optional Gemini refinement.
 ]
+
+[project.optional-dependencies]
+legacy = ["mlx-whisper"]
 
 [project.scripts]
 dictate = "dictation.cli:main"

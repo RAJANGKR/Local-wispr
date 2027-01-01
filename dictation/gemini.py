@@ -3,6 +3,9 @@ from http.client import HTTPSConnection, HTTPException
 import json
 import re
 import ssl
+import socket
+from urllib.request import getproxies, proxy_bypass
+from urllib.parse import urlsplit
 from time import perf_counter
 
 from .refinement import (
@@ -12,7 +15,7 @@ from .refinement import (
 )
 
 GEMINI_HOST = "generativelanguage.googleapis.com"
-DEFAULT_GEMINI_MODEL = "gemini-helium"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_TIMEOUT = 12.0
 
 
@@ -25,6 +28,22 @@ def valid_key(key):
     return isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{10,512}", key) is not None
 
 
+def google_connection():
+    """TLS to Google, optionally via a configured HTTP CONNECT tunnel."""
+    import certifi
+    context = ssl.create_default_context(cafile=certifi.where())
+    proxy = getproxies().get("https")
+    if not proxy or proxy_bypass(GEMINI_HOST):
+        return HTTPSConnection(GEMINI_HOST, timeout=GEMINI_TIMEOUT, context=context)
+    address = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+    if address.scheme != "http" or not address.hostname or address.username is not None:
+        raise RefinementError("Gemini needs an HTTP proxy without credentials or a direct connection.")
+    connection = HTTPSConnection(address.hostname, address.port or 80,
+                                 timeout=GEMINI_TIMEOUT, context=context)
+    connection.set_tunnel(GEMINI_HOST, 443)
+    return connection
+
+
 def gemini_request(text, model, key, prompt):
     if not valid_model(model):
         raise RefinementError("Invalid Gemini model ID.")
@@ -32,7 +51,6 @@ def gemini_request(text, model, key, prompt):
         raise RefinementError("Gemini API key is missing or invalid. Check Settings.")
     # The embedded Python runtime may not have a system OpenSSL CA file;
     # certifi is bundled with the app. Verification is never disabled.
-    import certifi
     config = {
         "responseMimeType": "application/json",
         "responseJsonSchema": OUTPUT_SCHEMA,
@@ -40,7 +58,7 @@ def gemini_request(text, model, key, prompt):
     }
     if model.startswith("gemini-2.5"):
         config["thinkingConfig"] = {"thinkingBudget": 0}
-    elif model.startswith(("gemini-3", "gemini-4")) or model == DEFAULT_GEMINI_MODEL:
+    elif model == "gemini-helium":
         config["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
     payload = {
         "systemInstruction": {"parts": [{"text": prompt}]},
@@ -48,9 +66,11 @@ def gemini_request(text, model, key, prompt):
         "generationConfig": config,
     }
     connection = None
+    stage = "connecting"
     try:
-        connection = HTTPSConnection(GEMINI_HOST, timeout=GEMINI_TIMEOUT,
-                                     context=ssl.create_default_context(cafile=certifi.where()))
+        connection = google_connection()
+        connection.connect()
+        stage = "waiting for a response"
         connection.request(
             "POST", f"/v1beta/models/{model}:generateContent",
             body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -80,8 +100,18 @@ def gemini_request(text, model, key, prompt):
         if not isinstance(edited, dict) or set(edited) != {"text"} or not isinstance(edited["text"], str):
             raise RefinementError("Gemini returned an unexpected output format.")
         return edited["text"]
+    except socket.gaierror:
+        raise RefinementError("DNS lookup failed for Google or the configured proxy.") from None
+    except ssl.SSLCertVerificationError:
+        raise RefinementError("Gemini TLS certificate verification failed.") from None
+    except ssl.SSLError:
+        raise RefinementError("Gemini TLS connection failed.") from None
+    except TimeoutError:
+        raise RefinementError(f"Gemini timed out while {stage} (12s socket timeout).") from None
+    except ConnectionRefusedError:
+        raise RefinementError("The Gemini or proxy connection was refused.") from None
     except (OSError, HTTPException) as exc:
-        raise RefinementError("Gemini connection failed or timed out.") from None
+        raise RefinementError(f"Gemini network error while {stage} ({type(exc).__name__}).") from None
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         raise RefinementError("Gemini returned an invalid or blocked response.") from None
     finally:

@@ -23,6 +23,7 @@ struct DesktopDataTests {
         precondition(GeminiCredentials.valid("fake-test-api-key"))
         precondition(!GeminiCredentials.valid("bad key\nheader"))
         precondition(!GeminiCredentials.valid(""))
+        precondition(TextInserter.explanation("permission").contains("Accessibility"))
         print("Desktop history migration and key format checks passed (no real Keychain changes).")
     }
 }

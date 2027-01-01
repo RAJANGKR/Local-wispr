@@ -29,11 +29,11 @@ def add_record_options(parser: argparse.ArgumentParser) -> None:
 
 def add_model_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model", default=DEFAULT_MODEL,
-                        help="A Hugging Face MLX model ID or local weights directory.")
+                        help="TinyASR (default) or an explicitly selected legacy MLX model.")
     parser.add_argument("--language", help="Language code such as en or hi; omit for detection.")
-    parser.add_argument("--vocabulary", default="", help="Comma-separated spelling hints for Whisper.")
+    parser.add_argument("--vocabulary", default="", help="Comma-separated terms for capitalization.")
     parser.add_argument("--offline", action="store_true",
-                        help="Use cached/local Whisper weights only; never download models.")
+                        help="Use local weights only; never download models.")
     parser.add_argument("--refine", action="store_true", help="Edit the transcript using a local Ollama model.")
     parser.add_argument("--refine-model", choices=LOCAL_MODELS, default=DEFAULT_REFINEMENT_MODEL,
                         help="Local text-editing model (default: qwen3:4b).")
@@ -77,11 +77,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     benchmark = commands.add_parser("benchmark", help="Compare raw Whisper models on one WAV file.")
     benchmark.add_argument("audio", type=Path)
-    benchmark.add_argument("--models", nargs="+", default=[DEFAULT_MODEL, SMALL_MODEL])
+    benchmark.add_argument("--models", nargs="+", default=[DEFAULT_MODEL])
     benchmark.add_argument("--runs", type=int, choices=range(1, 6), default=2,
                            help="Calls per model (default: 2).")
     benchmark.add_argument("--language", help="Language code; omit for automatic detection.")
-    benchmark.add_argument("--vocabulary", default="", help="Comma-separated spelling hints for Whisper.")
+    benchmark.add_argument("--vocabulary", default="", help="Comma-separated terms for capitalization.")
     benchmark.add_argument("--reference", help="Exact spoken words for optional word error rate.")
     benchmark.add_argument("--allow-download", action="store_true",
                            help="Allow Hugging Face downloads for uncached models (offline by default).")
@@ -277,7 +277,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         os.environ["HF_HUB_OFFLINE"] = "1"
     if args.reference is not None and not words(args.reference):
         raise ValueError("Reference must contain at least one word.")
-    print("Comparing raw Whisper transcripts; Qwen refinement is not used.")
+    print("Measuring raw transcripts; Qwen refinement is not used.")
     print("First-call timing can include model loading or downloads; repeat timing is separate.")
     failed = False
     for model in args.models:

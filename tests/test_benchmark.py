@@ -57,7 +57,7 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(main(["benchmark", "clip.wav"]), 1)
             self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
         self.assertEqual([call.args[1] for call in engine.call_args_list],
-                         [DEFAULT_MODEL, SMALL_MODEL])
+                         [DEFAULT_MODEL])
 
 
 if __name__ == "__main__":

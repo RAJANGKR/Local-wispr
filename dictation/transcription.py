@@ -6,7 +6,7 @@ import re
 from time import perf_counter
 from typing import Callable, Any
 
-DEFAULT_MODEL = "mlx-community/whisper-tiny"
+DEFAULT_MODEL = "tinyasr"
 SMALL_MODEL = "mlx-community/whisper-small-mlx"
 MAX_VOCABULARY_BYTES = 600
 MAX_VOCABULARY_TERMS = 30
@@ -56,6 +56,10 @@ def transcribe_audio(
 
     prompt = vocabulary_prompt(vocabulary)
     started = perf_counter()
+    if engine is None and model == DEFAULT_MODEL:
+        from .tiny_engine import recognize
+        text, code = recognize(audio_path, language, vocabulary)
+        return Transcription(text.strip(), code, perf_counter() - started)
     if engine is None:
         import mlx_whisper
         engine = mlx_whisper.transcribe

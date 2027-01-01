@@ -15,13 +15,25 @@ final class TextInserter {
 
     private var target: Target?
 
+    static func explanation(_ status: String) -> String {
+        switch status {
+        case "permission", "post_permission": return "Enable Accessibility for VoiceDock."
+        case "terminal_app": return "Automatic paste is disabled in terminals."
+        case "secure_field": return "Automatic paste is disabled in password fields."
+        case "focus_changed": return "The text field or cursor moved."
+        case "no_focused_field", "no_active_app": return "Click in the text field before dictating."
+        case "expired": return "The target app took too long to respond."
+        default: return "No supported editable field was detected."
+        }
+    }
+
     func authorize() -> String {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
         guard AXIsProcessTrustedWithOptions(options as CFDictionary) else { return "permission" }
         if !CGPreflightPostEventAccess() {
             _ = CGRequestPostEventAccess()
         }
-        return "authorized"
+        return CGPreflightPostEventAccess() ? "authorized" : "post_permission"
     }
 
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -60,21 +72,27 @@ final class TextInserter {
         let subrole = attribute(element, kAXSubroleAttribute) as? String
         guard subrole != kAXSecureTextFieldSubrole, role != kAXSecureTextFieldSubrole
         else { return (nil, "secure_field") }
-        guard role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole
+        let range = attribute(element, kAXSelectedTextRangeAttribute)
+        let webEditor = (role == kAXGroupRole || role == "AXWebArea")
+            && attribute(element, "AXEditable") as? Bool == true && range != nil
+        guard role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole || webEditor
         else { return (nil, "unsupported_role:" + (role ?? "unknown")) }
         if let enabled = attribute(element, kAXEnabledAttribute) as? Bool, !enabled {
             return (nil, "disabled_field")
         }
 
+        // Send a normal paste to browser editors so their own input handlers run.
+        let browser = ["com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox",
+                       "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
+                       "com.openai.chat"].contains(bundle)
         let direct = isSettable(element, kAXSelectedTextAttribute)
-        let range = attribute(element, kAXSelectedTextRangeAttribute)
         // Require evidence that this is a text-editing target, not just an
         // arbitrary focused UI element. Some web editors expose only a caret.
         guard direct || isSettable(element, kAXValueAttribute) || range != nil
         else { return (nil, "not_editable") }
 
         return (Target(pid: app.processIdentifier, element: element,
-                       selectionRange: range, directInsertion: direct), "captured")
+                       selectionRange: range, directInsertion: direct && !((browser || webEditor) && CGPreflightPostEventAccess())), "captured")
     }
 
     func capture() -> String {

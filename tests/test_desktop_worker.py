@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from dictation.desktop_worker import DesktopWorker
 from dictation.refinement import Refinement, RefinementError
-from dictation.transcription import SMALL_MODEL, Transcription
+from dictation.transcription import DEFAULT_MODEL, Transcription
 
 
 class DesktopWorkerTests(TestCase):
@@ -34,17 +34,17 @@ class DesktopWorkerTests(TestCase):
 
     def test_start_stop_and_refinement_events(self):
         worker, recording, completed, messages, paths, transcribe, refine = self.make_worker()
-        worker.command({"action": "start", "model": SMALL_MODEL, "refine": True})
+        worker.command({"action": "start", "model": DEFAULT_MODEL, "refine": True})
         self.assertTrue(recording.wait(2))
         # Duplicate start cannot launch another recording.
-        worker.command({"action": "start", "model": SMALL_MODEL, "refine": False})
+        worker.command({"action": "start", "model": DEFAULT_MODEL, "refine": False})
         worker.command({"action": "stop"})
         self.assertTrue(completed.wait(2))
         worker.thread.join(2)
         self.assertEqual([m["event"] for m in messages],
                          ["recording", "transcribing", "refining", "result"])
         self.assertEqual(messages[-1]["text"], "Hello.")
-        transcribe.assert_called_once_with(paths[0], model=SMALL_MODEL)
+        transcribe.assert_called_once_with(paths[0], model=DEFAULT_MODEL)
         self.assertFalse(paths[0].exists())
         self.assertFalse(worker.active)
 
@@ -78,7 +78,7 @@ class DesktopWorkerTests(TestCase):
         worker.command({"action": "stop"})
         self.assertTrue(completed.wait(2))
         worker.thread.join(2)
-        transcribe.assert_called_once_with(paths[0], model=SMALL_MODEL, vocabulary="Whisper, Qwen")
+        transcribe.assert_called_once_with(paths[0], model=DEFAULT_MODEL, vocabulary="Whisper, Qwen")
 
     def test_invalid_vocabulary_rejected_before_recording(self):
         worker, recording, completed, messages, *_ = self.make_worker()
@@ -169,7 +169,7 @@ class DesktopWorkerTests(TestCase):
     def test_language_and_local_style_forwarded(self):
         worker, recording, completed, messages, paths, transcribe, local = self.make_worker()
         self.run_dictation(worker, recording, completed, language="mr", style="professional")
-        transcribe.assert_called_once_with(paths[0], model=SMALL_MODEL, language="mr")
+        transcribe.assert_called_once_with(paths[0], model=DEFAULT_MODEL, language="mr")
         local.assert_called_once_with("Um, hello.", "qwen3:4b", style="professional")
 
     def test_connection_test_uses_fixed_example_and_no_microphone(self):

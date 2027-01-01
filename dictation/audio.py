@@ -96,6 +96,7 @@ def record_audio_until_stop(
     destination: Path,
     wait_for_stop: Callable[[Event], None],
     device: int | None = None,
+    *, live=None,
 ) -> Path:
     """Capture audio until the caller requests a stop or the buffer is full."""
     import sounddevice as sd
@@ -123,7 +124,26 @@ def record_audio_until_stop(
         callback=on_audio,
         finished_callback=finished.set,
     ):
-        wait_for_stop(finished)
+        if live is None:
+            wait_for_stop(finished)
+        else:
+            # Only the recorder writes, and publishes _size after copying bytes.
+            # Read complete 160 ms frames outside PortAudio's callback thread.
+            cursor = 0
+            step = round(sample_rate * 0.16) * SAMPLE_WIDTH
+            def pump():
+                nonlocal cursor
+                if buffer._size - cursor < step:
+                    return
+                block = bytes(buffer._data[cursor:cursor + step])
+                cursor += step
+                if sample_rate != SAMPLE_RATE:
+                    import numpy as np
+                    from scipy.signal import resample_poly
+                    samples = np.frombuffer(block, dtype="<i2").astype(np.float32)
+                    block = resample_poly(samples, 2560, len(samples)).clip(-32768, 32767).astype("<i2").tobytes()
+                live(block)
+            wait_for_stop(finished, pump)
         ended_early = finished.is_set() and not buffer.full
 
     if ended_early:

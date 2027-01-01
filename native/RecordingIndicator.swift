@@ -8,7 +8,7 @@ private final class PassiveStatusPanel: NSPanel {
 }
 
 private enum IndicatorContent {
-    case working(phase: DictationPhase, startedAt: Date?, shortcut: Bool, provider: String)
+    case working(phase: DictationPhase, startedAt: Date?, shortcut: Bool, provider: String, preview: String)
     case feedback(DictationFeedback)
 }
 
@@ -20,7 +20,7 @@ private struct IndicatorView: View {
     var body: some View {
         HStack(spacing: 12) {
             switch content {
-            case let .working(phase, startedAt, shortcut, provider):
+            case let .working(phase, startedAt, shortcut, provider, preview):
                 if phase == .recording {
                     Image(systemName: startedAt == nil ? "mic" : "mic.fill")
                         .foregroundStyle(startedAt == nil ? accent : warm)
@@ -41,7 +41,8 @@ private struct IndicatorView: View {
                                 }
                             }
                         }
-                        Text(shortcut ? "⌃ ⇧ Space to finish" : "Stop from VoiceDock")
+                        Text(preview.isEmpty ? (shortcut ? "⌃ ⇧ Space to finish" : "Stop from VoiceDock") : preview)
+                            .lineLimit(2).truncationMode(.head)
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.64))
                     }
                 } else {
@@ -50,7 +51,7 @@ private struct IndicatorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(phase == .refining ? "Refining text" : phase == .transcribing ? "Transcribing" : "Finishing recording")
                             .font(.system(size: 13, weight: .semibold))
-                        Text(phase == .refining ? (provider == "gemini" ? "Gemini is editing online" : "Qwen is editing locally") : phase == .transcribing ? "Whisper is processing locally" : "Closing microphone")
+                        Text(phase == .refining ? (provider == "gemini" ? "Gemini is editing online" : "Qwen is editing locally") : phase == .transcribing ? "TinyASR is finalizing locally" : "Closing microphone")
                             .font(.system(size: 11)).foregroundStyle(.white.opacity(0.64))
                     }
                 }
@@ -94,7 +95,7 @@ final class RecordingIndicatorController {
 
         if backend.phase.busy {
             present(.working(phase: backend.phase, startedAt: backend.recordingStartedAt,
-                             shortcut: backend.shortcutAvailable, provider: backend.activeRefinementProvider))
+                             shortcut: backend.shortcutAvailable, provider: backend.activeRefinementProvider, preview: backend.preview))
             wasBusy = true
         } else if wasBusy, let feedback = backend.feedback {
             wasBusy = false

@@ -109,8 +109,13 @@ def local_request(method: str, path: str, payload: dict[str, Any] | None = None)
         if not isinstance(decoded, dict):
             raise RefinementError("Unexpected Ollama response format.")
         return decoded
+    except ConnectionRefusedError:
+        raise RefinementError("Ollama refused the connection. Open Ollama or run ollama serve.") from None
+    except TimeoutError:
+        action = "checking installed models" if method == "GET" else "editing with Qwen"
+        raise RefinementError(f"Ollama timed out while {action} ({TIMEOUT:g}s).") from None
     except (OSError, HTTPException) as exc:
-        raise RefinementError("Cannot reach local Ollama or the request timed out.") from exc
+        raise RefinementError(f"Local Ollama connection failed ({type(exc).__name__}).") from None
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise RefinementError("Invalid JSON returned by the local server.") from exc
     finally:

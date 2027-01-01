@@ -100,7 +100,7 @@ struct DesktopView: View {
                     Circle().fill(backend.phase == .unavailable ? .orange : mint).frame(width: 7, height: 7)
                     Text(backend.phase == .unavailable ? "Engine unavailable" : "On-device engine").font(.system(size: 12, weight: .medium))
                 }
-                Text(backend.cloudEnabled ? "Whisper + Gemini" : backend.refine ? "Whisper + Ollama" : "Whisper only").font(.system(size: 11)).foregroundStyle(.white.opacity(0.52))
+                Text(backend.cloudEnabled ? "TinyASR + Gemini" : backend.refine ? "TinyASR + Ollama" : "TinyASR only").font(.system(size: 11)).foregroundStyle(.white.opacity(0.52))
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -145,7 +145,7 @@ struct DesktopView: View {
                     }
                     Text(backend.phase == .recording ? "Go ahead, speak." : "Speak. We'll type.")
                         .font(.system(size: 30, weight: .semibold)).foregroundStyle(.white)
-                    Text(backend.status).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
+                    Text(backend.preview.isEmpty ? backend.status : backend.preview).font(.system(size: 13)).foregroundStyle(.white.opacity(0.75))
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 9) {
                         if backend.phase == .unavailable {
@@ -155,7 +155,10 @@ struct DesktopView: View {
                                          icon: backend.phase == .recording ? "stop.fill" : "mic.fill") { backend.toggle() }
                                 .disabled(backend.testingGemini || (backend.phase != .ready && backend.phase != .recording))
                         }
-                        if backend.shortcutAvailable {
+                        if backend.phase.busy {
+                            Button("Cancel") { backend.cancelSession() }.foregroundStyle(.white).buttonStyle(.plain)
+                        }
+                        if backend.shortcutAvailable && !backend.phase.busy {
                             Text("⌃ ⇧ Space").font(.system(size: 12, weight: .medium, design: .monospaced))
                                 .padding(.horizontal, 10).padding(.vertical, 9)
                                 .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
@@ -284,7 +287,7 @@ struct DesktopView: View {
                     let modelLabel = entry.refinementProvider == "gemini" ? (entry.refinementModel ?? "Gemini") :
                         entry.refinementModel == "qwen3:1.7b" ? "Qwen 1.7B" :
                         entry.refinementWarning == nil ? "Qwen 4B" : "Refinement attempt"
-                    Text(String(format: "Whisper %.2fs · %@ %.2fs", entry.engineSeconds, modelLabel, refinementSeconds)
+                    Text(String(format: "Speech %.2fs · %@ %.2fs", entry.engineSeconds, modelLabel, refinementSeconds)
                          + (entry.fallbackReason != nil ? " (includes cloud attempt)" :
                             entry.refinementAttempts == 2 ? " · 2 attempts" : ""))
                         .font(.system(size: 11)).foregroundStyle(muted)
@@ -298,7 +301,7 @@ struct DesktopView: View {
                         .font(.system(size: 11)).foregroundStyle(.orange).help(reason)
                 }
                 if let raw = entry.rawText, raw != entry.text {
-                    DisclosureGroup("Original Whisper transcript") {
+                    DisclosureGroup("Original transcript") {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(raw).font(.system(size: 13)).textSelection(.enabled)
                             Button("Copy original") { backend.copy(raw) }
@@ -306,7 +309,7 @@ struct DesktopView: View {
                     }.font(.system(size: 12)).foregroundStyle(muted)
                 }
                 if let warning = entry.refinementWarning {
-                    Label("Whisper only · refinement skipped", systemImage: "exclamationmark.circle")
+                    Label("TinyASR only · refinement skipped", systemImage: "exclamationmark.circle")
                         .font(.system(size: 11)).foregroundStyle(.orange)
                         .help(warning)
                 }
@@ -348,25 +351,22 @@ struct DesktopView: View {
                     Toggle("Show dashboard when app launches", isOn: $backend.openDashboardOnLaunch).toggleStyle(.switch)
                     Text("Turn this off to start quietly in the menu bar. VoiceDock only opens the microphone when you initiate dictation.")
                         .font(.system(size: 12)).foregroundStyle(muted)
-                    Text(backend.packaged ? "Packaged build: Python and its libraries are bundled. Model weights remain in your local caches." : "Development build: keep VoiceDock and its Python environment in the project directory.")
+                    Text(backend.packaged ? "Packaged build: Python and its libraries are bundled. TinyASR is bundled. Ollama models stay in your local cache." : "Development build: keep VoiceDock and its Python environment in the project directory.")
                         .font(.system(size: 11)).foregroundStyle(muted)
                 }
             }
             settingsCard("Speech recognition", icon: "waveform") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Picker("Whisper model", selection: $backend.model) {
-                        Text("Small · higher accuracy").tag("mlx-community/whisper-small-mlx")
-                        Text("Tiny · lower latency").tag("mlx-community/whisper-tiny")
-                    }.disabled(backend.phase.busy)
+                    Label("TinyASR · live preview and final pass", systemImage: "waveform")
                     Picker("Spoken language", selection: $backend.language) {
-                        Text("Auto-detect / mixed speech").tag("auto")
+                        Text("Auto-detect").tag("auto")
                         Text("English").tag("en")
                         Text("Hindi").tag("hi")
                         Text("Marathi").tag("mr")
                     }.disabled(backend.phase.busy)
-                    Text("Select your primary spoken language for better recognition. Auto-detect is best for mixed speech; accuracy varies by model.")
+                    Text("One language per recording. Choose a language for faster previews, or let TinyASR detect it from the first few seconds.")
                         .font(.system(size: 12)).foregroundStyle(muted)
-                    Text("Uses models already cached on this Mac. No model downloads from the app.")
+                    Text("English, Hindi and Marathi packs work offline.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                 }
             }
@@ -374,11 +374,11 @@ struct DesktopView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Names and technical terms")
                         .font(.system(size: 12, weight: .medium))
-                    TextField("e.g. Whisper, Qwen, Ollama, MLX", text: $backend.vocabulary, axis: .vertical)
+                    TextField("e.g. TinyASR, Qwen, Ollama", text: $backend.vocabulary, axis: .vertical)
                         .textFieldStyle(.roundedBorder)
                         .lineLimit(2...4)
                         .disabled(backend.phase.busy)
-                    Text("Separate terms with commas or new lines. Whisper uses these as spelling hints, not automatic replacements.")
+                    Text("Separate terms with commas or new lines. TinyASR restores capitalization for matching terms after recognition.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                     Text("Optional · up to 30 terms and 600 UTF-8 bytes")
                         .font(.system(size: 11)).foregroundStyle(backend.vocabulary.utf8.count > 600 ? Color.orange : muted)
@@ -435,7 +435,7 @@ struct DesktopView: View {
                         Text("Professional · polished wording").tag("professional")
                         Text("Structured · paragraphs and lists").tag("structured")
                     }.disabled(!backend.refine)
-                    Text("Local Qwen requires Ollama and a downloaded model. If the selected editor fails, VoiceDock keeps the original Whisper text.")
+                    Text("Local Qwen requires Ollama and a downloaded model. If the selected editor fails, VoiceDock keeps the original transcript.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                 }
                 .disabled(backend.phase.busy || backend.testingGemini)
@@ -454,6 +454,9 @@ struct DesktopView: View {
                     Text("When insertion isn't safe or available, the transcript is copied to the clipboard.")
                         .font(.system(size: 12)).foregroundStyle(muted)
                     Button("Check Accessibility permission") { backend.authorize() }
+                    if !backend.insertionStatus.isEmpty {
+                        Text(backend.insertionStatus).font(.system(size: 12)).foregroundStyle(muted)
+                    }
                     if !backend.shortcutAvailable {
                         Text("Shortcut registration failed. Quit the terminal hotkey session and reopen VoiceDock.").font(.system(size: 12)).foregroundStyle(.orange)
                     }
@@ -489,7 +492,30 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow?
     private var item: NSStatusItem?
 
+    // This app creates NSApplication directly, so there is no storyboard
+    // installing the Edit menu. Nil targets route actions to the focused editor.
+    private func installMainMenu() {
+        let bar = NSMenu()
+        let application = NSMenu(title: "VoiceDock")
+        bar.addItem(withTitle: "VoiceDock", action: nil, keyEquivalent: "").submenu = application
+        application.addItem(withTitle: "Hide VoiceDock", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        application.addItem(.separator())
+        application.addItem(withTitle: "Quit VoiceDock", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = NSMenu(title: "Edit")
+        bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+            .keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        NSApp.mainMenu = bar
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         let appWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 730),
                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                  backing: .buffered, defer: false)
@@ -527,6 +553,11 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggle.isEnabled = !backend.testingGemini && (backend.phase == .ready || active)
         menu.autoenablesItems = false
         menu.addItem(toggle)
+        if backend.phase.busy {
+            let cancel = NSMenuItem(title: "Cancel dictation", action: #selector(cancelRecording), keyEquivalent: "")
+            cancel.target = self
+            menu.addItem(cancel)
+        }
         let show = NSMenuItem(title: "Open VoiceDock", action: #selector(showWindow), keyEquivalent: "")
         show.target = self
         menu.addItem(show)
@@ -537,6 +568,7 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.menu = menu
     }
 
+    @objc private func cancelRecording() { backend.cancelSession() }
     @objc private func toggleRecording() { backend.toggle() }
     @objc private func showWindow() {
         NSApplication.shared.activate(ignoringOtherApps: true)
